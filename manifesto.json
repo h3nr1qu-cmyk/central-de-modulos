@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-07 09:57:51",
+  "atualizado_em": "2026-12-07 09:58:13",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "",
   "central": {
@@ -10,5 +10,17 @@
     "notas": "",
     "atualizado_em": ""
   },
-  "modulos": {}
+  "modulos": {
+    "EXTRACAO DE CP 3.2.py": {
+      "arquivo": "EXTRACAO DE CP 3.2.py",
+      "nome": "2. Extração de CP (PROC–IBR–ROD 101/2020)",
+      "descricao": "Leitura de documentos (Excel, Word, PDF), cálculo de estacas e amostragem (Projetos 818, 889, 804, 915 e 866) e exportação em XLSX/PDF.",
+      "icone": "🧪",
+      "cor": "#15803D",
+      "sha256": "5424c577e1cac6c7dce03c1d1c24e2b2e8a94a5d9e9cff4b1db0d17973dc30af",
+      "tamanho": 182102,
+      "atualizado_em": "2026-12-07 09:58:13",
+      "publicado_por": "Henrique Felismino Neto"
+    }
+  }
 }
