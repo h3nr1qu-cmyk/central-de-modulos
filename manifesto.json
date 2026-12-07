@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-07 10:43:29",
+  "atualizado_em": "2026-12-07 10:43:37",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "6718277cc6a4f25aae921a5aaab6ebf3ad5099eeb784a3e3846114396083efa0",
   "central": {
@@ -53,7 +53,7 @@
       "cor": "#0F766E",
       "sha256": "ad4063ff94d10bf49f6aeedfec8d88f92544f355742808c79e26cfdace0218cc",
       "tamanho": 285899,
-      "atualizado_em": "2026-12-07 10:43:21",
+      "atualizado_em": "2026-12-07 10:43:37",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
