@@ -1,14 +1,15 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-07 09:58:29",
+  "atualizado_em": "2026-12-07 10:08:07",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "3342f85d86aefad506beeac8cd9749a93a57d338cad8c201cfe950e2cc436c12",
   "central": {
-    "versao": "6.3",
-    "arquivo": "",
-    "sha256": "",
+    "versao": "5.9",
+    "arquivo": "CENTRAL_FERRAMENTAS 5.9.py",
+    "sha256": "fd0200c7b8b413bb5346e3f88d71bb2ed5c7efa9dfd54802f6fc9b84b7f87560",
     "notas": "",
-    "atualizado_em": ""
+    "atualizado_em": "2026-12-07 10:08:07",
+    "publicado_por": "Henrique Felismino Neto"
   },
   "modulos": {
     "EXTRACAO DE CP 3.2.py": {
