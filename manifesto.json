@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-07 10:43:21",
+  "atualizado_em": "2026-12-07 10:43:29",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "6718277cc6a4f25aae921a5aaab6ebf3ad5099eeb784a3e3846114396083efa0",
   "central": {
@@ -32,17 +32,6 @@
       "sha256": "56cf64c5a7426ffa51477e16a2f83d133a89754bf1877a6ee33faf97ffcd5077",
       "tamanho": 161843,
       "atualizado_em": "2026-12-07 09:58:19",
-      "publicado_por": "Henrique Felismino Neto"
-    },
-    "PREPARADOR DE KIT 11.2.py": {
-      "arquivo": "PREPARADOR DE KIT 11.2.py",
-      "nome": "3. Preparatório Kit de Ensaios",
-      "descricao": "Montagem simultânea em abas compactas arrastáveis sem duplicidade, cópia automática na pasta, seleção múltipla, Lixeira nativa, persistência (.kit_config.json), relatório de pendências em PDF e consolidado mensal.",
-      "icone": "🗂️",
-      "cor": "#0F766E",
-      "sha256": "e70c2058cfbc891e8f8778737a0381fe2c67aa0d10c70941b0979bf24eccd63d",
-      "tamanho": 284312,
-      "atualizado_em": "2026-12-07 09:58:24",
       "publicado_por": "Henrique Felismino Neto"
     },
     "RELATORIO DE CAP 3.4.py": {
