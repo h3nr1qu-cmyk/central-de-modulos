@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-07 09:58:13",
+  "atualizado_em": "2026-12-07 09:58:19",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "",
   "central": {
@@ -20,6 +20,17 @@
       "sha256": "5424c577e1cac6c7dce03c1d1c24e2b2e8a94a5d9e9cff4b1db0d17973dc30af",
       "tamanho": 182102,
       "atualizado_em": "2026-12-07 09:58:13",
+      "publicado_por": "Henrique Felismino Neto"
+    },
+    "PREENCHIMENTO DE VAZIOS 2.8.py": {
+      "arquivo": "PREENCHIMENTO DE VAZIOS 2.8.py",
+      "nome": "4. Preenchimento de Vazios",
+      "descricao": "Lançamento automático de CPs na aba DADOS via XML com leitor universal (VAZIOS CP, Extração Consolidada, CSV e outros).",
+      "icone": "📊",
+      "cor": "#2563EB",
+      "sha256": "56cf64c5a7426ffa51477e16a2f83d133a89754bf1877a6ee33faf97ffcd5077",
+      "tamanho": 161843,
+      "atualizado_em": "2026-12-07 09:58:19",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
