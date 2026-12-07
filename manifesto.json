@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-07 09:58:24",
+  "atualizado_em": "2026-12-07 09:58:29",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "",
   "central": {
@@ -42,6 +42,17 @@
       "sha256": "e70c2058cfbc891e8f8778737a0381fe2c67aa0d10c70941b0979bf24eccd63d",
       "tamanho": 284312,
       "atualizado_em": "2026-12-07 09:58:24",
+      "publicado_por": "Henrique Felismino Neto"
+    },
+    "RELATORIO DE CAP 3.4.py": {
+      "arquivo": "RELATORIO DE CAP 3.4.py",
+      "nome": "1. Relatório de Chegada de CAP",
+      "descricao": "Preenchimento automático da planilha de CAP com 6 registros fotográficos, auto-identificação visual offline, organização/rotação global de PDFs em A4 e geração de PDF completo.",
+      "icone": "🛢️",
+      "cor": "#1E3A8A",
+      "sha256": "3ce4071ffcd4b1bf209c5e0ccf41f10b8d37d152a069af2392ea059417bd4f66",
+      "tamanho": 161869,
+      "atualizado_em": "2026-12-07 09:58:29",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
