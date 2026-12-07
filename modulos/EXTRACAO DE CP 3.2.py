@@ -1,0 +1,4529 @@
+from collections import Counter
+from contextlib import suppress
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import tkinter as tk
+import traceback
+import unicodedata
+from tkinter import filedialog, messagebox, ttk
+
+import openpyxl
+from openpyxl.utils import get_column_letter
+
+try:
+    import docx
+except ImportError:
+    docx = None
+
+try:
+    import pypdf
+except ImportError:
+    pypdf = None
+
+try:
+    import pdfplumber
+except ImportError:
+    pdfplumber = None
+
+try:
+    import pandas as pd
+except ImportError:
+    pd = None
+
+
+# ==============================================================================
+# METADADOS PARA A CENTRAL MODULAR
+# ==============================================================================
+
+MODULO_INFO = {
+    "nome": "2. Extração de CP (PROC–IBR–ROD 101/2020)",
+    "descricao": "Leitura de documentos (Excel, Word, PDF), cálculo de estacas e amostragem (Projetos 818, 889, 804, 915 e 866) e exportação em XLSX/PDF.",
+    "cor": "#15803D",
+    "ordem": 2,
+}
+
+
+# ==============================================================================
+# CONFIGURAÇÕES E PERSISTÊNCIA DA PLANILHA MODELO
+# ==============================================================================
+
+ARQUIVO_CONFIG_NOME = "extracao_cp_modelo_config.json"
+ARQUIVO_MODELO_SALVO_NOME = "extracao_cp_modelo_ficha_salvo.xlsx"
+
+
+def _obter_pasta_config() -> str:
+    """Retorna uma pasta gravável para salvar a configuração e a cópia da planilha modelo."""
+    candidatos = []
+    try:
+        candidatos.append(os.path.dirname(os.path.abspath(__file__)))
+    except NameError:
+        pass
+    candidatos.append(os.path.join(os.path.expanduser("~"), ".extracao_cp_config"))
+
+    for pasta in candidatos:
+        try:
+            os.makedirs(pasta, exist_ok=True)
+            teste = os.path.join(pasta, ".teste_gravacao_cp")
+            with open(teste, "w", encoding="utf-8") as f:
+                f.write("ok")
+            os.remove(teste)
+            return pasta
+        except OSError:
+            continue
+    return tempfile.gettempdir()
+
+
+def salvar_modelo_config(caminho_xlsx: str):
+    """Salva o caminho da planilha modelo e mantém uma cópia local para recarga automática."""
+    caminho_abs = os.path.abspath(caminho_xlsx)
+    nome_original = os.path.basename(caminho_abs)
+    pasta_cfg = _obter_pasta_config()
+    caminho_cfg = os.path.join(pasta_cfg, ARQUIVO_CONFIG_NOME)
+    caminho_backup = os.path.join(pasta_cfg, ARQUIVO_MODELO_SALVO_NOME)
+
+    with suppress(OSError):
+        if os.path.isfile(caminho_abs) and os.path.abspath(caminho_backup) != caminho_abs:
+            shutil.copy2(caminho_abs, caminho_backup)
+
+    dados = {
+        "caminho_modelo": caminho_abs,
+        "nome_original": nome_original,
+        "backup_local": caminho_backup if os.path.isfile(caminho_backup) else "",
+        "atualizado_em": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with suppress(OSError):
+        with open(caminho_cfg, "w", encoding="utf-8") as f:
+            json.dump(dados, f, ensure_ascii=False, indent=2)
+
+
+def carregar_modelo_config():
+    """Carrega automaticamente a planilha modelo salva anteriormente.
+    Retorna (caminho_arquivo, nome_exibicao) ou ('', '') se não houver modelo salvo."""
+    pasta_cfg = _obter_pasta_config()
+    caminho_cfg = os.path.join(pasta_cfg, ARQUIVO_CONFIG_NOME)
+    caminho_backup_padrao = os.path.join(pasta_cfg, ARQUIVO_MODELO_SALVO_NOME)
+
+    if os.path.isfile(caminho_cfg):
+        with suppress(Exception):
+            with open(caminho_cfg, "r", encoding="utf-8") as f:
+                dados = json.load(f)
+            caminho_orig = str(dados.get("caminho_modelo") or "").strip()
+            nome_orig = str(dados.get("nome_original") or "").strip()
+            backup_salvo = str(dados.get("backup_local") or caminho_backup_padrao).strip()
+
+            if caminho_orig and os.path.isfile(caminho_orig):
+                return caminho_orig, (nome_orig or os.path.basename(caminho_orig))
+            if backup_salvo and os.path.isfile(backup_salvo):
+                exib = f"{nome_orig} (cópia salva)" if nome_orig else os.path.basename(backup_salvo)
+                return backup_salvo, exib
+
+    if os.path.isfile(caminho_backup_padrao):
+        return caminho_backup_padrao, "Modelo salvo"
+
+    return "", ""
+
+
+def limpar_modelo_config():
+    """Remove a configuração e a cópia local da planilha modelo salva."""
+    pasta_cfg = _obter_pasta_config()
+    for nome in (ARQUIVO_CONFIG_NOME, ARQUIVO_MODELO_SALVO_NOME):
+        alvo = os.path.join(pasta_cfg, nome)
+        if os.path.isfile(alvo):
+            with suppress(OSError):
+                os.remove(alvo)
+
+
+# ==============================================================================
+# CONFIGURAÇÕES, TEMA DARK DASHBOARD E REGEX PRÉ-COMPILADOS
+# ==============================================================================
+
+PROJETOS_DISPONIVEIS = (
+    "818 GAP",
+    "889 EGL+RAP",
+    "804 EGL",
+    "915 GAP+RAP",
+    "866 BASE NEGRA",
+)
+
+MAPA_NOMES_PROJ = {
+    "818": "818 GAP",
+    "889": "889 EGL+RAP",
+    "804": "804 EGL",
+    "915": "915 GAP+RAP",
+    "866": "866 BASE NEGRA",
+}
+
+DESCRICOES_PROJETOS = {
+    "818 GAP": "Subtrechos exatos de 100 m com saltos de continuidade (furo a 30 m).",
+    "915 GAP+RAP": "Subtrechos exatos de 100 m com saltos de continuidade (furo a 30 m).",
+    "889 EGL+RAP": "1 ensaio por placa; agrupa pares de 10 cm no mesmo furo. Alinha com 866.",
+    "804 EGL": "1 ensaio por placa; agrupa pares de 10 cm no mesmo furo. Alinha com 866.",
+    "866 BASE NEGRA": "Por caminhões (1→2 | 2–5→5 | >5→1/cam.), sem estacas repetidas. Alinha c/ 889/804.",
+}
+
+TEMA = {
+    "bg": "#0F172A",
+    "bg_status": "#0B1120",
+    "sidebar": "#141D2F",
+    "sidebar_ativo": "#22304A",
+    "card": "#182235",
+    "card_alt": "#1E2B42",
+    "campo": "#111A2B",
+    "borda": "#26334D",
+    "borda_forte": "#334669",
+    "header": "#141D2F",
+    "header_btn": "#22304A",
+    "texto": "#F1F5F9",
+    "texto_sec": "#94A3B8",
+    "texto_suave": "#64748B",
+    "primaria": "#16A34A",
+    "primaria_hover": "#15803D",
+    "azul": "#2563EB",
+    "azul_claro": "#3B82F6",
+    "vermelho": "#DC2626",
+    "vermelho_bg": "#3A1B24",
+    "vermelho_fg": "#FCA5A5",
+    "verde_bg": "#123127",
+    "verde_fg": "#4ADE80",
+    "verde_borda": "#166534",
+    "ambar_bg": "#352613",
+    "ambar_fg": "#FBBF24",
+    "azul_bg": "#172A4D",
+    "azul_fg": "#60A5FA",
+    "cinza_btn": "#24324A",
+    "zebra": "#151F33",
+    "selecao": "#1D4ED8",
+}
+
+LINHAS_POR_QUADRO = 21
+SENTIDOS_VALIDOS = ("LESTE", "OESTE", "NORTE", "SUL", "AMBOS")
+TOLERANCIA_ALINHAMENTO_M = 70
+
+MAPA_PLACA = str.maketrans({
+    "Α": "A", "Β": "B", "Ε": "E", "Ζ": "Z", "Η": "H",
+    "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N", "Ο": "O",
+    "Ρ": "P", "Τ": "T", "Υ": "Y", "Χ": "X",
+})
+
+RE_DATA = re.compile(r"(\d{2}/\d{2}/\d{4})")
+RE_PREFIXO_KM = re.compile(r"^(?:KM|Km|km|ESTACA|Estaca|estaca)\.?\s*")
+RE_NUM_DECIMAL = re.compile(r"\d+(?:\.\d+)?")
+RE_PROJ_MARCADO_ANTES = re.compile(
+    r"[\(\[]\s*[xX]\s*[\)\]]\s*(?:PROJETO|PROJ\.?)?\s*(818|889|804|915|866)\b",
+    re.I,
+)
+RE_PROJ_MARCADO_DEPOIS = re.compile(
+    r"\b(818|889|804|915|866)\b(?:\s*[:\-–—/]?\s*(?:EGL(?:\s*\+?\s*RAP)?|GAP(?:\s*\+?\s*RAP)?|BASE\s*NEGRA))?\s*[\(\[]\s*[xX]\s*[\)\]]",
+    re.I,
+)
+RE_QUALQUER_CHECKBOX = re.compile(r"[\(\[]\s*[xX]?\s*[\)\]]")
+RE_CHECKBOX_GERAL = re.compile(r"([\(\[])\s*[xX]?\s*([\)\]])")
+RE_PALAVRAS_ALFANUM = re.compile(r"[A-Z0-9]+")
+RE_PROJ_CHECKBOX_VAZIO = re.compile(
+    r"(?:[\(\[]\s*[\)\]]\s*(?:PROJETO|PROJ\.?)?\s*(?:818|889|804|915|866)\b"
+    r"|\b(?:818|889|804|915|866)\b\s*[\(\[]\s*[\)\]])",
+    re.I,
+)
+RE_PROJ_ROTULO = re.compile(
+    r"(?:(?:PROJETO|PROJ\.?|C[ÓO]D(?:IGO)?\.?|OBRA|CONTRATO)\s*(?:N[º°\.]?\s*)?[:\-–—]?\s*(?:(?:EGL|GAP|BASE\s*NEGRA)(?:\s*\+?\s*RAP)?\s*[:\-–—/]?\s*)?(818|889|804|915|866)\b"
+    r"|\b(?:EGL(?:\s*\+?\s*RAP)?|GAP(?:\s*\+?\s*RAP)?|BASE\s*NEGRA)\s*[:\-–—/]?\s*(818|889|804|915|866)\b"
+    r"|\b(818|889|804|915|866)\s*[:\-–—/]?\s*(?:EGL|GAP|BASE\s*NEGRA)\b)",
+    re.I,
+)
+RE_PROJ_COD = re.compile(r"(?<![\+\d,\.])(818|889|804|915|866)(?![\+\d]|,[0-9]|\.[1-9]|\.[0-9]{2})")
+RE_PROJ_GAP_RAP = re.compile(r"GAP\s*\+?\s*RAP")
+RE_PROJ_EGL_RAP = re.compile(r"EGL\s*\+?\s*RAP")
+RE_PROJ_GAP = re.compile(r"\bGAP(?:\s+GRADED)?\b")
+RE_PROJ_EGL = re.compile(r"\bEGL\b")
+RE_PLACA_EXATA = re.compile(r"^[A-Z]{3}[\-\s]?[0-9A-Z][A-Z0-9]\d{2}$", re.I)
+RE_PLACA_INLINE = re.compile(r"\b([A-Z]{3}[\-\s]?[0-9A-Z][A-Z0-9]\d{2})\b")
+RE_PLACA_HDR = re.compile(r"PLACA\s*(?:DO\s*CAMINH[ÃA]O)?")
+RE_KM_INLINE = re.compile(
+    r"(?:KM|Km|km|ESTACA|Estaca)?\.?\s*(\d{1,3}(?:\s*\+\s*\d{1,3}(?:[,.]\d+)?|[,.]\d{1,3}))",
+    re.I,
+)
+RE_ESP_FULL = re.compile(r"(\d+(?:\.\d+)?)\s*(?:cm|mm)?")
+RE_ESP_UNID = re.compile(r"(?<![\+\d])(\d+(?:\.\d+)?)\s*(?:cm|mm)\b")
+RE_UNID_CM_MM = re.compile(r"\b(?:cm|mm)\b", re.I)
+RE_ESP_HDR = re.compile(r"ESP\.?(?:\s*\(CM\))?")
+RE_ESP_HDR_XL = re.compile(r"ESP\.?(?:\s*\(?(?:CM|MM)\)?)?")
+RE_ESP_HDR_XL2 = re.compile(r"\bESP\.?\s*(?:DE\s*)?(?:PROJETO|CAMADA|CM|MM)\b")
+RE_KM_HDR_XL = re.compile(r"\b(?:KM|INICIAL|FINAL|IN[ÍI]CIO|T[ÉE]RMINO|INI\.?|FIM|EST\.?)\b")
+RE_ESP_TEXTO = (
+    re.compile(r"(?:ESPESSURA|ESP\.?)\s*(?:DE\s*)?(?:PROJETO|PROJ\.?|MÉDIA|MEDIA|CAMADA)?\s*[:=\-]?\s*(\d+(?:[,.]\d+)?\s*(?:cm|mm)?)", re.I),
+    re.compile(r"(?:CAMADA|CBUQ|GAP\s*GRADED|BASE\s*NEGRA|EGL|GAP)\s*(?:DE\s*)?(\d+(?:[,.]\d+)?)\s*(?:cm|mm)\b", re.I),
+    re.compile(r"(?<![\+\d])(\d+(?:[,.]\d+)?)\s*(?:cm|mm)\b", re.I),
+)
+RE_FS = re.compile(r"\bF\.?\s*S\.?\b")
+RE_CABINE_NUM = re.compile(
+    r"\b(?:CABINE\s*(?:N[º°\.]?\s*)?[:\-]?\s*0*(\d{1,3})|(?:CAB\.?|AVI)\s*(?:N[º°\.]?\s*)?[:\-]?\s*0*(\d{1,2}))(?![\dA-Za-z])",
+    re.I,
+)
+RE_CABINE_SOLTA = re.compile(r"\b(?:CABINE|AVI)\b", re.I)
+RE_CABINE_CELL_SOLTA = re.compile(r"^\s*(?:CABINE|CAB\.?|AVI)\s*$", re.I)
+RE_CABINE_HDR = re.compile(r"\b(?:CABINE|CAB\.?|AVI)\b", re.I)
+RE_FAIXA_NUM = re.compile(r"(?:FAIXA|FX\.?)?\s*[:\-]?\s*0*(\d+)\b")
+RE_FAIXA_TXT = re.compile(r"(?:FAIXA|FX\.?)\s*[:\-]?\s*0*(\d+)\b")
+RE_FAIXA_WORD = re.compile(r"\bFAIXA\b")
+RE_TOKENS_SPLIT = re.compile(r"[\s\|\t\;\,\/\(\)]+")
+RE_CHECKBOX_VAZIO = re.compile(r"\(\s*[xX]?\s*\)")
+RE_NON_DIGIT = re.compile(r"\D")
+RE_ESPACOS_MULTIPLOS = re.compile(r"\s+")
+RE_ARQUIVO_INVALIDO = re.compile(r'[\\/:*?"<>|]+')
+
+_EQUIPE_KW = (
+    r"(?:EQUIPE(?:\s+DE\s+(?:APLICA[ÇC][ÃA]O|PAVIMENTA[ÇC][ÃA]O|OBRA|PRODU[ÇC][ÃA]O|CAMPO|SERVI[ÇC]O|MASSA|FRENTE))?"
+    r"|ENCARREGADO(?:\s+DE\s+(?:OBRA|CAMPO|PAVIMENTA[ÇC][ÃA]O|EQUIPE|TURMA|FRENTE))?"
+    r"|FRENTE(?:\s+DE\s+(?:SERVI[ÇC]O|OBRA|TRABALHO|APLICA[ÇC][ÃA]O))?"
+    r"|TURMA(?:\s+DE\s+(?:SERVI[ÇC]O|OBRA|APLICA[ÇC][ÃA]O))?)"
+)
+RE_EQUIPE_PREFIXO = re.compile(rf"\b{_EQUIPE_KW}\b", re.I)
+RE_EQUIPE_ROTULO_EXATO = re.compile(rf"^\s*{_EQUIPE_KW}\s*[:=\-–—/]?\s*$", re.I)
+RE_EQUIPE_INLINE = re.compile(rf"\b{_EQUIPE_KW}\s*(?:[:=\-–—]\s*|\s+)([^\n\|;]+)", re.I)
+RE_EQUIPE_PARADA = re.compile(
+    r"\b(?:DATA|PROJETO|PROJ\.?|PISTA|SENTIDO|FAIXA|CABINE|ESTACA|KM|ESPESSURA|ESP\.?|"
+    r"PLACA|RODOVIA|TRECHO|OBRA|CONTRATO|LOTE|USINA|MASSA|TEMP(?:ERATURA)?|HORA|"
+    r"TURNO|TON(?:ELADAS)?|QTD|QNTD|OBS(?:ERVA[ÇC][ÕO]ES)?|ASSINATURA|FISCALIZA[ÇC][ÃA]O|"
+    r"LABORAT[ÓO]RIO|CONCESSION[ÁA]RIA|PREENCHIDO|ENCARREGADO|EQUIPE|FRENTE|TURMA)\b\s*[:=\-–—/]?",
+    re.I,
+)
+RE_EQUIPE_ARQUIVO = re.compile(
+    r"(?:^|[\s\-–—_\(\)\[\]])(?:EQUIPE|ENCARREGADO|FRENTE|TURMA)\s*[:=\-–—_]?\s*"
+    r"([A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9\s\.]{0,35}?)"
+    r"(?=\s*(?:[\-–—_\(\)\[\]]|\d{2}[\.\-_]\d{2}|PROJETO|PROJ|818|889|804|915|866|$))",
+    re.I,
+)
+RE_HORA_SIMPLES = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+RE_PREFIXO_EQUIPE_INICIO = re.compile(r"^EQUIPE\s+", re.I)
+
+STOPWORDS_ENCARREGADO = {
+    "EQUIPE", "ENCARREGADO", "FRENTE", "TURMA",
+    "DE", "DA", "DO", "DOS", "DAS", "E", "X",
+}
+
+TERMOS_INVALIDOS_EQUIPE = {
+    "", "NAN", "NONE", "NAT", "-", "--", "N/A", "S/N",
+    "EQUIPE", "ENCARREGADO", "FRENTE", "TURMA",
+    "DATA", "PROJETO", "PROJ", "PISTA", "SENTIDO", "FAIXA",
+    "CABINE", "ESTACA", "KM", "ESPESSURA", "ESP", "PLACA", "RODOVIA",
+    "TRECHO", "OBRA", "CONTRATO", "LOTE", "USINA", "HORA",
+    "TURNO", "OBS", "OBSERVACAO", "OBSERVACOES", "OBSERVAÇÃO", "OBSERVAÇÕES",
+    "TOTAL", "LESTE", "OESTE", "NORTE", "SUL", "AMBOS", "FS", "ACOST", "ACOST.",
+    "ASSINATURA", "LABORATORIO", "LABORATÓRIO", "FISCALIZACAO", "FISCALIZAÇÃO",
+    "CONCESSIONARIA", "CONCESSIONÁRIA",
+}
+
+TERMOS_IGNORAR_KM = (
+    "TEMP", "CARGA", "TON", "MASSA", "QNTD", "QTD",
+    "ITEM", "NOTA", "TICKET", "HORA", "LARGURA",
+    "PROJETO", "PROJ", "COD", "CÓD", "EXTENS",
+    "COMPR", "ÁREA", "AREA", "PESO", "NF", "SEQUEN", "SEQ", "VIAGEM",
+)
+
+
+# ==============================================================================
+# UTILITÁRIOS DE INTERFACE (DARK DASHBOARD) E CONVERSÃO
+# ==============================================================================
+
+def configurar_estilos_cp(root=None):
+    """Configura estilos escuros dedicados para o módulo Extração de CP."""
+    style = ttk.Style()
+    with suppress(Exception):
+        style.theme_use("clam")
+
+    if root is not None:
+        with suppress(Exception):
+            root.option_add("*TCombobox*Listbox.background", TEMA["card"])
+            root.option_add("*TCombobox*Listbox.foreground", TEMA["texto"])
+            root.option_add("*TCombobox*Listbox.selectBackground", TEMA["azul"])
+            root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+
+    style.configure(
+        "CP.Treeview",
+        background=TEMA["campo"],
+        fieldbackground=TEMA["campo"],
+        foreground=TEMA["texto"],
+        rowheight=30,
+        font=("Segoe UI", 9),
+        borderwidth=0,
+        relief="flat",
+    )
+    style.configure(
+        "CP.Treeview.Heading",
+        background=TEMA["card_alt"],
+        foreground=TEMA["texto_sec"],
+        font=("Segoe UI", 8, "bold"),
+        relief="flat",
+        borderwidth=0,
+        padding=(8, 7),
+    )
+    style.map(
+        "CP.Treeview.Heading",
+        background=[("active", TEMA["sidebar_ativo"])],
+        foreground=[("active", TEMA["texto"])],
+    )
+    style.map(
+        "CP.Treeview",
+        background=[("selected", TEMA["selecao"])],
+        foreground=[("selected", "#FFFFFF")],
+    )
+
+    style.configure(
+        "CP.TCombobox",
+        fieldbackground=TEMA["campo"],
+        background=TEMA["card_alt"],
+        foreground=TEMA["texto"],
+        arrowcolor=TEMA["texto_sec"],
+        bordercolor=TEMA["borda"],
+        lightcolor=TEMA["borda"],
+        darkcolor=TEMA["borda"],
+        padding=(6, 5),
+        font=("Segoe UI", 9),
+    )
+    style.map(
+        "CP.TCombobox",
+        fieldbackground=[("readonly", TEMA["campo"]), ("focus", TEMA["campo"])],
+        foreground=[("readonly", TEMA["texto"]), ("focus", TEMA["texto"])],
+        selectbackground=[("readonly", TEMA["campo"])],
+        selectforeground=[("readonly", TEMA["texto"])],
+        bordercolor=[("focus", TEMA["azul_claro"])],
+    )
+
+    style.configure(
+        "CP.TEntry",
+        fieldbackground=TEMA["campo"],
+        foreground=TEMA["texto"],
+        insertcolor=TEMA["texto"],
+        bordercolor=TEMA["borda"],
+        lightcolor=TEMA["borda"],
+        darkcolor=TEMA["borda"],
+        padding=(6, 5),
+        font=("Segoe UI", 9),
+    )
+    style.map("CP.TEntry", bordercolor=[("focus", TEMA["azul_claro"])])
+
+    style.configure(
+        "CP.Vertical.TScrollbar",
+        background=TEMA["cinza_btn"],
+        troughcolor=TEMA["campo"],
+        arrowcolor=TEMA["texto_sec"],
+        bordercolor=TEMA["campo"],
+        relief="flat",
+    )
+    style.map("CP.Vertical.TScrollbar", background=[("active", TEMA["borda_forte"])])
+
+    style.configure(
+        "CP.Horizontal.TProgressbar",
+        background=TEMA["azul_claro"],
+        troughcolor=TEMA["campo"],
+        bordercolor=TEMA["borda"],
+        lightcolor=TEMA["azul_claro"],
+        darkcolor=TEMA["azul"],
+    )
+
+
+def criar_botao(
+    parent,
+    texto,
+    comando,
+    bg=None,
+    fg=None,
+    padx=12,
+    pady=6,
+    font_size=9,
+    bold=True,
+    borda=None,
+):
+    """Cria botão plano estilizado para o tema escuro."""
+    bg_final = bg if bg is not None else TEMA["cinza_btn"]
+    fg_final = fg if fg is not None else TEMA["texto"]
+    peso = "bold" if bold else "normal"
+    kw = {}
+    if borda:
+        kw["highlightbackground"] = borda
+        kw["highlightthickness"] = 1
+    return tk.Button(
+        parent,
+        text=texto,
+        command=comando,
+        bg=bg_final,
+        fg=fg_final,
+        activebackground=bg_final,
+        activeforeground=fg_final,
+        font=("Segoe UI", font_size, peso),
+        relief="flat",
+        bd=0,
+        padx=padx,
+        pady=pady,
+        cursor="hand2",
+        **kw,
+    )
+
+
+def criar_card(parent, padx=14, pady=12, bg=None, borda=None):
+    """Cria um painel escuro com borda sutil e cantos retos."""
+    cor_bg = bg if bg is not None else TEMA["card"]
+    cor_borda = borda if borda is not None else TEMA["borda"]
+    externo = tk.Frame(parent, bg=cor_bg, highlightbackground=cor_borda, highlightthickness=1)
+    interno = tk.Frame(externo, bg=cor_bg, padx=padx, pady=pady)
+    interno.pack(fill="both", expand=True)
+    return externo, interno
+
+
+def criar_cabecalho_modulo(parent, titulo: str, subtitulo: str = "", voltar_menu_callback=None, ajuda_callback=None):
+    """Cria a barra superior escura com linha divisória inferior."""
+    wrapper = tk.Frame(parent, bg=TEMA["borda"])
+    wrapper.pack(side="top", fill="x")
+
+    header = tk.Frame(wrapper, bg=TEMA["header"], height=54)
+    header.pack(fill="x", pady=(0, 1))
+    header.pack_propagate(False)
+
+    if voltar_menu_callback:
+        criar_botao(
+            header,
+            "← Menu Principal",
+            voltar_menu_callback,
+            bg=TEMA["header_btn"],
+            fg=TEMA["texto"],
+            padx=12,
+            pady=6,
+            font_size=8,
+        ).pack(side="left", padx=(14, 6), pady=11)
+
+    centro = tk.Frame(header, bg=TEMA["header"])
+    centro.pack(side="left", padx=14, pady=6)
+    tk.Label(
+        centro,
+        text=titulo,
+        bg=TEMA["header"],
+        fg=TEMA["texto"],
+        font=("Segoe UI", 11, "bold"),
+        anchor="w",
+    ).pack(anchor="w")
+    if subtitulo:
+        tk.Label(
+            centro,
+            text=subtitulo,
+            bg=TEMA["header"],
+            fg=TEMA["texto_sec"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).pack(anchor="w")
+
+    if ajuda_callback:
+        criar_botao(
+            header,
+            "? Critérios",
+            ajuda_callback,
+            bg=TEMA["header_btn"],
+            fg=TEMA["texto"],
+            padx=12,
+            pady=6,
+            font_size=8,
+        ).pack(side="right", padx=14, pady=11)
+
+    return header
+
+
+def criar_modal_progresso(parent, titulo: str, mensagem: str, largura: int = 380) -> tk.Toplevel:
+    """Cria uma janela modal de progresso no tema escuro."""
+    modal = tk.Toplevel(parent)
+    modal.title(titulo)
+    modal.geometry(f"{largura}x135")
+    modal.configure(bg=TEMA["card"])
+    modal.resizable(False, False)
+    modal.grab_set()
+
+    tk.Label(
+        modal,
+        text=mensagem,
+        bg=TEMA["card"],
+        fg=TEMA["texto"],
+        font=("Segoe UI", 9, "bold"),
+        pady=20,
+    ).pack()
+    prog_bar = ttk.Progressbar(
+        modal,
+        mode="indeterminate",
+        length=largura - 65,
+        style="CP.Horizontal.TProgressbar",
+    )
+    prog_bar.pack(pady=4)
+    prog_bar.start(10)
+    return modal
+
+
+def _eh_nulo(val) -> bool:
+    return val is None or val != val
+
+
+def sanitizar_nome_arquivo(texto: str) -> str:
+    """Remove caracteres proibidos para nomes de arquivo no sistema operacional."""
+    limpo = RE_ARQUIVO_INVALIDO.sub(" ", str(texto or ""))
+    return RE_ESPACOS_MULTIPLOS.sub(" ", limpo).strip(" .-_")
+
+
+def gerar_nome_arquivo_saida(caminho_doc: str, projeto_tipo: str, equipe: str = "") -> str:
+    """Monta o nome padrão do arquivo final (.xlsx), incluindo a equipe identificada quando disponível."""
+    base_name = sanitizar_nome_arquivo(os.path.splitext(os.path.basename(caminho_doc))[0]) or "FICHA"
+    proj_limpo = sanitizar_nome_arquivo(projeto_tipo) or "818 GAP"
+    equipe_limpa = sanitizar_nome_arquivo(equipe).upper()
+    equipe_limpa = RE_PREFIXO_EQUIPE_INICIO.sub("", equipe_limpa).strip()
+
+    if equipe_limpa:
+        ja_tem_equipe = bool(re.search(rf"\bEQUIPE\s+{re.escape(equipe_limpa)}\b", base_name, re.I))
+        if not ja_tem_equipe:
+            return f"{base_name} - EQUIPE {equipe_limpa} - PROJETO {proj_limpo} - PREENCHIDO.xlsx"
+    return f"{base_name} - PROJETO {proj_limpo} - PREENCHIDO.xlsx"
+
+
+def formatar_km(metros: int) -> str:
+    """Converte metros inteiros para o formato AAA+BBB (ex: 214565 -> '214+565')."""
+    km, m = divmod(metros, 1000)
+    return f"{km}+{m:03d}"
+
+
+def parse_km_para_metros(valor_str) -> int:
+    """Converte '214+565', '214+565,5', '184,3', '214,565' ou número decimal para metros inteiros."""
+    if _eh_nulo(valor_str):
+        raise ValueError("KM vazio")
+    if isinstance(valor_str, (int, float)):
+        val_float = float(valor_str)
+        if val_float <= 0:
+            raise ValueError("KM não positivo")
+        return int(round(val_float * 1000)) if val_float < 1000 else int(round(val_float))
+
+    s = str(valor_str).strip()
+    if not s or ":" in s or "/" in s:
+        raise ValueError("Não é KM")
+    s = RE_PREFIXO_KM.sub("", s).replace(" ", "")
+
+    if "+" in s:
+        partes = s.split("+")
+        if len(partes) != 2 or not partes[0] or not partes[1]:
+            raise ValueError("Formato + inválido")
+        km_digits = RE_NON_DIGIT.sub("", partes[0])
+        if not km_digits:
+            raise ValueError("KM sem dígito")
+        m_parte = int(round(float(partes[1].replace(",", "."))))
+        return int(km_digits) * 1000 + m_parte
+
+    s_clean = s.replace(",", ".")
+    if not RE_NUM_DECIMAL.fullmatch(s_clean):
+        raise ValueError(f"Texto não numérico para KM: {valor_str}")
+    val_float = float(s_clean)
+    if val_float <= 0:
+        raise ValueError("KM não positivo")
+    return int(round(val_float * 1000)) if val_float < 1000 else int(round(val_float))
+
+
+def corrigir_placa(placa: str) -> str:
+    """Corrige caracteres cirílicos/gregos comuns em OCR ou digitação de placas."""
+    return str(placa).upper().strip().translate(MAPA_PLACA).rstrip(".")
+
+
+def _formatar_placa_token(token: str):
+    v_clean = corrigir_placa(token).replace(" ", "")
+    if RE_PLACA_EXATA.match(v_clean):
+        return f"{v_clean[:3]}-{v_clean[3:]}" if ("-" not in v_clean and len(v_clean) == 7) else v_clean
+    return None
+
+
+def _eh_rotulo_outro_campo(texto: str) -> bool:
+    """Retorna True se a célula parecer o rótulo de outro campo de cabeçalho (ex: DATA:, PROJETO:)."""
+    s = str(texto or "").strip().upper()
+    if not s:
+        return False
+    s_base = s.rstrip(":-–—/ ").strip()
+    if s_base in TERMOS_INVALIDOS_EQUIPE:
+        return True
+    if RE_EQUIPE_PARADA.match(s) and (":" in s or len(s_base.split()) <= 2):
+        return True
+    return False
+
+
+def normalizar_equipe(valor) -> str:
+    """Normaliza o nome/identificador da equipe em maiúsculas sem espaços extras, rejeitando falsos positivos."""
+    if _eh_nulo(valor) or isinstance(valor, bool):
+        return ""
+    if isinstance(valor, (datetime.datetime, datetime.date)):
+        return ""
+    if pd is not None and isinstance(valor, pd.Timestamp):
+        return ""
+    if isinstance(valor, (int, float)):
+        num = float(valor)
+        if num.is_integer() and 1 <= int(num) <= 99:
+            return str(int(num))
+        return ""
+
+    s = str(valor).replace("\r", " ").replace("\n", " ").strip()
+    if not s:
+        return ""
+
+    s = RE_DATA.split(s)[0]
+    s = RE_ESPACOS_MULTIPLOS.sub(" ", s).strip(" :;-–—/|.,\"'()")
+    s = s.upper()
+
+    if not s or len(s) > 45:
+        return ""
+    if s in TERMOS_INVALIDOS_EQUIPE:
+        return ""
+    if s in MAPA_NOMES_PROJ:
+        return ""
+    if "+" in s or RE_HORA_SIMPLES.match(s):
+        return ""
+    if RE_PLACA_EXATA.match(s.replace(" ", "")):
+        return ""
+    if RE_UNID_CM_MM.search(s) and RE_NUM_DECIMAL.search(s):
+        return ""
+    if s.isdigit():
+        num_i = int(s)
+        return s if 1 <= num_i <= 99 else ""
+    if RE_NUM_DECIMAL.fullmatch(s.replace(",", ".")):
+        return ""
+
+    return s
+
+
+def detectar_equipe(texto: str) -> str:
+    """Identifica automaticamente a equipe a partir de linhas de texto contendo Equipe/Encarregado/Frente/Turma."""
+    if not texto:
+        return ""
+
+    for linha in str(texto).splitlines():
+        linha_limpa = linha.strip()
+        if not linha_limpa or not RE_EQUIPE_PREFIXO.search(linha_limpa):
+            continue
+
+        for m in RE_EQUIPE_INLINE.finditer(linha_limpa):
+            trecho = m.group(1).strip()
+            trecho = RE_EQUIPE_PARADA.split(trecho)[0]
+            eq = normalizar_equipe(trecho)
+            if eq:
+                return eq
+
+    return ""
+
+
+def detectar_equipe_nome_arquivo(nome_arquivo: str) -> str:
+    """Fallback para detectar a equipe no nome do arquivo ou aba (ex: '... EQUIPE MEZENGA ...')."""
+    if not nome_arquivo:
+        return ""
+    m = RE_EQUIPE_ARQUIVO.search(str(nome_arquivo))
+    if m:
+        trecho = RE_EQUIPE_PARADA.split(m.group(1))[0]
+        return normalizar_equipe(trecho)
+    return detectar_equipe(nome_arquivo)
+
+
+def _detectar_projeto_checkbox(texto: str):
+    """Identifica projeto marcado em checkbox '( X ) 804' ou '804 ( X )' respeitando a orientação da linha."""
+    for linha in texto.splitlines():
+        if not RE_QUALQUER_CHECKBOX.search(linha):
+            continue
+        m_chk = RE_QUALQUER_CHECKBOX.search(linha)
+        m_cod = RE_PROJ_COD.search(linha)
+        if not m_chk or not m_cod:
+            continue
+        if m_chk.start() < m_cod.start():
+            m = RE_PROJ_MARCADO_ANTES.search(linha)
+            if m:
+                return m.group(1)
+            m = RE_PROJ_MARCADO_DEPOIS.search(linha)
+            if m:
+                return m.group(1)
+        else:
+            m = RE_PROJ_MARCADO_DEPOIS.search(linha)
+            if m:
+                return m.group(1)
+            m = RE_PROJ_MARCADO_ANTES.search(linha)
+            if m:
+                return m.group(1)
+    return None
+
+
+def detectar_projeto(texto: str):
+    """Identifica automaticamente o código do projeto (818, 889, 804, 915 ou 866)."""
+    if not texto:
+        return None
+
+    proj_chk = _detectar_projeto_checkbox(texto)
+    if proj_chk:
+        return proj_chk
+
+    m_rotulo = RE_PROJ_ROTULO.search(texto)
+    if m_rotulo:
+        return m_rotulo.group(1) or m_rotulo.group(2) or m_rotulo.group(3)
+
+    texto_sem_vazio = RE_PROJ_CHECKBOX_VAZIO.sub(" ", texto)
+    m_cod = RE_PROJ_COD.search(texto_sem_vazio)
+    if m_cod:
+        return m_cod.group(1)
+
+    upper = texto.upper()
+    if "BASE NEGRA" in upper or "BASENEGRA" in upper:
+        return "866"
+    if RE_PROJ_GAP_RAP.search(upper):
+        return "915"
+    if RE_PROJ_EGL_RAP.search(upper):
+        return "889"
+    if RE_PROJ_GAP.search(upper):
+        return "818"
+    if RE_PROJ_EGL.search(upper):
+        return "804"
+    return None
+
+
+def normalizar_espessura(valor_str):
+    """Converte texto ou número de espessura para valor numérico em cm ou mantém '"'."""
+    if _eh_nulo(valor_str) or isinstance(valor_str, bool):
+        return None
+    if isinstance(valor_str, (int, float)):
+        num = float(valor_str)
+        if num <= 0:
+            return None
+        if num >= 20 and num.is_integer():
+            num /= 10.0
+        return round(num, 2) if 1.0 <= num <= 25.0 else None
+
+    v = str(valor_str).strip().lower().replace(",", ".")
+    if not v or v in ("none", "nan", "nat", "-"):
+        return None
+    if v in ('"', "”", "“", "''"):
+        return '"'
+    if "+" in v or ":" in v or "/" in v:
+        return None
+
+    m = RE_ESP_FULL.fullmatch(v) or RE_ESP_UNID.search(v)
+    if not m:
+        return None
+
+    num = float(m.group(1))
+    if "mm" in v and num >= 15:
+        num /= 10.0
+    elif num >= 20 and "." not in m.group(1):
+        num /= 10.0
+
+    return round(num, 2) if 1.0 <= num <= 25.0 else None
+
+
+def extrair_espessura_texto(texto: str):
+    """Extrai espessura de cabeçalhos ou linhas de texto evitando falsos positivos com KM/Faixa."""
+    if not texto:
+        return None
+    for padrao in RE_ESP_TEXTO:
+        m = padrao.search(texto)
+        if m:
+            raw_val = m.group(1).strip().lower().replace(",", ".")
+            if "+" in raw_val:
+                continue
+            num_m = RE_NUM_DECIMAL.search(raw_val)
+            if not num_m:
+                continue
+            num_str = num_m.group(0)
+            num = float(num_str)
+            if "mm" in raw_val and num >= 15:
+                num /= 10.0
+            elif num >= 20 and "." not in num_str:
+                num /= 10.0
+            if 1.0 <= num <= 25.0:
+                return round(num, 2)
+    return None
+
+
+def _extrair_cabine_match(texto: str):
+    """Extrai nomenclatura 'AVI XX' de um texto contendo Cabine/Cab./AVI + número."""
+    m = RE_CABINE_NUM.search(texto)
+    if not m:
+        return None
+    num_str = m.group(1) if m.group(1) is not None else m.group(2)
+    return f"AVI {int(num_str):02d}"
+
+
+def normalizar_faixa(valor, padrao: str = "1", eh_cabine: bool = False) -> str:
+    """Padroniza a faixa/cabine:
+    - Cabine / AVI (ex: 'Cabine 1', 'Cabine 05', 'CAB 3', 'AVI 12') -> 'AVI 01', 'AVI 05', 'AVI 03', 'AVI 12' (ou 'AVI 00')
+    - Faixa de Segurança -> 'FS'
+    - Acostamento -> 'ACOST.'
+    - Faixas numeradas ('FAIXA 01', 'Faixa 02', '01', '1', etc.) -> número sem zero à esquerda ('1', '2'...)
+    """
+    if _eh_nulo(valor):
+        return padrao
+    if isinstance(valor, (int, float)):
+        num = int(round(float(valor)))
+        if eh_cabine:
+            return f"AVI {num:02d}" if num >= 0 else "AVI 00"
+        return str(num) if num > 0 else padrao
+
+    s = str(valor).strip().upper()
+    if not s or s in ("NAN", "NONE", "NAT", "-", "FAIXA"):
+        return padrao
+
+    cab_fmt = _extrair_cabine_match(s)
+    if cab_fmt is not None:
+        return cab_fmt
+    if RE_CABINE_CELL_SOLTA.match(s):
+        return "AVI 00"
+
+    if "SEGURAN" in s or RE_FS.search(s):
+        return "FS"
+    if "ACOST" in s:
+        return "ACOST."
+
+    m_num = RE_FAIXA_NUM.search(s)
+    if m_num:
+        num = int(m_num.group(1))
+        if eh_cabine:
+            return f"AVI {num:02d}"
+        return str(num) if num > 0 else padrao
+
+    s_limpo = RE_FAIXA_WORD.sub("", s).strip(" :-.")
+    return s_limpo if s_limpo else padrao
+
+
+def detectar_faixa(texto: str, faixa_padrao: str = "1") -> str:
+    """Identifica Cabine ('AVI XX'), Faixa de Segurança ('FS'), Acostamento ('ACOST.') ou Faixa numerada ('1', '2'...)."""
+    upper = str(texto or "").upper()
+    sem_placas = RE_PLACA_INLINE.sub(" ", upper)
+
+    cab_fmt = _extrair_cabine_match(sem_placas)
+    if cab_fmt is not None:
+        return cab_fmt
+    if RE_CABINE_SOLTA.search(sem_placas) and "FAIXA" not in sem_placas:
+        return "AVI 00"
+
+    if "SEGURAN" in sem_placas or RE_FS.search(sem_placas):
+        return "FS"
+    if "ACOST" in sem_placas:
+        return "ACOST."
+    m_fx = RE_FAIXA_TXT.search(sem_placas)
+    if m_fx:
+        num = int(m_fx.group(1))
+        return str(num) if num > 0 else normalizar_faixa(faixa_padrao, "1")
+    return normalizar_faixa(faixa_padrao, "1")
+
+
+# ==============================================================================
+# LEITURA E EXTRAÇÃO DE DOCUMENTOS (WORD, PDF, EXCEL)
+# ==============================================================================
+
+def ler_texto_word(caminho_docx: str) -> str:
+    if docx is None:
+        raise ImportError(
+            "A biblioteca 'python-docx' não está instalada.\n"
+            "Para ler arquivos Word (.docx), instale com: pip install python-docx"
+        )
+    doc = docx.Document(caminho_docx)
+    linhas = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+    for tabela in doc.tables:
+        for row in tabela.rows:
+            linha_tab = " | ".join(cell.text.strip().replace("\n", " ") for cell in row.cells)
+            if linha_tab.strip(" |"):
+                linhas.append(linha_tab)
+    return "\n".join(linhas)
+
+
+def ler_texto_pdf(caminho_pdf: str) -> str:
+    texto_total = []
+    if pdfplumber is not None:
+        with suppress(Exception):
+            with pdfplumber.open(caminho_pdf) as pdf:
+                for page in pdf.pages:
+                    t = page.extract_text()
+                    if t:
+                        texto_total.append(t)
+                    for table in page.extract_tables():
+                        for row in table:
+                            texto_total.append(" | ".join(str(c or "").strip().replace("\n", " ") for c in row))
+                if texto_total:
+                    return "\n".join(texto_total)
+
+    if pypdf is None:
+        raise ImportError("A biblioteca 'pypdf' não está instalada.")
+
+    reader = pypdf.PdfReader(caminho_pdf)
+    for page in reader.pages:
+        t = page.extract_text()
+        if t:
+            texto_total.append(t)
+
+    resultado = "\n".join(texto_total)
+    if not resultado.strip():
+        raise ValueError("O PDF parece ser uma imagem digitalizada sem camada de texto.")
+    return resultado
+
+
+def extrair_dados_texto_geral(texto_completo: str):
+    data_producao = None
+    m_data = RE_DATA.search(texto_completo)
+    if m_data:
+        with suppress(ValueError):
+            data_producao = datetime.datetime.strptime(m_data.group(1), "%d/%m/%Y")
+
+    codigo_projeto = detectar_projeto(texto_completo)
+    espessura_global = extrair_espessura_texto(texto_completo)
+    equipe_encontrada = detectar_equipe(texto_completo)
+    equipes_tabela = Counter()
+
+    registros = []
+    sentido_atual = "LESTE"
+    faixa_atual = "1"
+    espessura_atual = espessura_global
+    col_esp_idx = None
+    col_fx_idx = None
+    col_eq_idx = None
+    col_fx_eh_cabine = False
+
+    for linha in texto_completo.splitlines():
+        linha_limpa = linha.strip()
+        if not linha_limpa:
+            continue
+
+        upper_l = linha_limpa.upper()
+        tem_pipe = "|" in linha_limpa
+        partes_linha = [p.strip() for p in linha_limpa.split("|")] if tem_pipe else None
+
+        if tem_pipe and not equipe_encontrada:
+            for idx_p, parte in enumerate(partes_linha):
+                if RE_EQUIPE_ROTULO_EXATO.match(parte):
+                    for prox_p in partes_linha[idx_p + 1 : idx_p + 4]:
+                        if not prox_p:
+                            continue
+                        if _eh_rotulo_outro_campo(prox_p):
+                            break
+                        eq_p = normalizar_equipe(prox_p)
+                        if eq_p:
+                            equipe_encontrada = eq_p
+                        break
+                    if equipe_encontrada:
+                        break
+
+        if tem_pipe and ("PLACA" in upper_l or "ESTACA" in upper_l or "KM" in upper_l):
+            for idx_c, nome_c in enumerate(partes_linha):
+                nome_u = nome_c.upper()
+                if "ESPESSURA" in nome_u or RE_ESP_HDR.fullmatch(nome_u):
+                    col_esp_idx = idx_c
+                if "FAIXA" in nome_u:
+                    col_fx_idx = idx_c
+                    col_fx_eh_cabine = False
+                elif RE_CABINE_HDR.search(nome_u):
+                    col_fx_idx = idx_c
+                    col_fx_eh_cabine = True
+                if RE_EQUIPE_ROTULO_EXATO.match(nome_u):
+                    col_eq_idx = idx_c
+            continue
+
+        if col_eq_idx is not None and partes_linha and col_eq_idx < len(partes_linha):
+            eq_tab = normalizar_equipe(partes_linha[col_eq_idx])
+            if eq_tab:
+                equipes_tabela[eq_tab] += 1
+
+        esp_cand = extrair_espessura_texto(linha_limpa)
+        if esp_cand is not None:
+            espessura_atual = esp_cand
+            if espessura_global is None:
+                espessura_global = esp_cand
+
+        esp_linha_tab = None
+        if col_esp_idx is not None and partes_linha and col_esp_idx < len(partes_linha):
+            esp_linha_tab = normalizar_espessura(partes_linha[col_esp_idx])
+            if esp_linha_tab is not None and esp_linha_tab != '"':
+                espessura_atual = esp_linha_tab
+                if espessura_global is None:
+                    espessura_global = esp_linha_tab
+
+        for s in SENTIDOS_VALIDOS:
+            if s in upper_l:
+                sentido_atual = s
+                break
+
+        faixa_atual = detectar_faixa(linha_limpa, faixa_atual)
+        if col_fx_idx is not None and partes_linha and col_fx_idx < len(partes_linha) and partes_linha[col_fx_idx]:
+            faixa_atual = normalizar_faixa(partes_linha[col_fx_idx], faixa_atual, eh_cabine=col_fx_eh_cabine)
+
+        placa_encontrada = None
+        for tok in RE_TOKENS_SPLIT.split(linha_limpa):
+            placa_encontrada = _formatar_placa_token(tok)
+            if placa_encontrada:
+                break
+
+        if not placa_encontrada:
+            m_pl_inline = RE_PLACA_INLINE.search(corrigir_placa(linha_limpa))
+            if m_pl_inline:
+                placa_encontrada = _formatar_placa_token(m_pl_inline.group(1))
+
+        if tem_pipe and partes_linha and (col_esp_idx is not None or col_eq_idx is not None):
+            trecho_km = " | ".join(
+                p for i_p, p in enumerate(partes_linha) if i_p not in (col_esp_idx, col_eq_idx)
+            )
+        else:
+            trecho_km = linha_limpa
+
+        kms_mais = []
+        kms_gerais = []
+        for km_str in RE_KM_INLINE.findall(trecho_km):
+            with suppress(ValueError):
+                val_m = parse_km_para_metros(km_str)
+                if "+" in km_str and val_m not in kms_mais:
+                    kms_mais.append(val_m)
+                if val_m not in kms_gerais:
+                    kms_gerais.append(val_m)
+        kms = kms_mais if len(kms_mais) >= 2 else kms_gerais
+
+        if placa_encontrada and len(kms) >= 2:
+            registros.append({
+                "placa": placa_encontrada,
+                "km_ini_m": kms[0],
+                "km_fim_m": kms[1],
+                "sentido": sentido_atual,
+                "faixa": normalizar_faixa(faixa_atual, "1"),
+                "espessura": esp_linha_tab if esp_linha_tab is not None else espessura_atual,
+            })
+
+    if not equipe_encontrada and equipes_tabela:
+        equipe_encontrada = equipes_tabela.most_common(1)[0][0]
+
+    return data_producao, codigo_projeto, espessura_global, equipe_encontrada, registros
+# === FIM DA PARTE 1 ===
+# === INÍCIO DA PARTE 2 ===
+def _identificar_colunas_excel(rows_header):
+    """Localiza índices de colunas de cabeçalho (espessura, placa, km, faixa/cabine, equipe) na aba Excel."""
+    col_esp_indices = set()
+    col_km_indices = set()
+    col_faixa_indices = set()
+    col_cabine_indices = set()
+    col_equipe_indices = set()
+    col_ignorar_km = set()
+
+    for row_vals in rows_header:
+        row_upper = " ".join(str(v).strip().upper() for v in row_vals if not _eh_nulo(v))
+        eh_cabecalho_tabela = (
+            "PLACA" in row_upper
+            or "ESTACA" in row_upper
+            or "KM" in row_upper
+            or "FAIXA" in row_upper
+            or "ESPESSURA" in row_upper
+        )
+        for c_idx, val in enumerate(row_vals):
+            if _eh_nulo(val):
+                continue
+            txt = str(val).strip().upper()
+            if not txt:
+                continue
+
+            if (
+                "ESPESSURA" in txt
+                or RE_ESP_HDR_XL.fullmatch(txt)
+                or RE_ESP_HDR_XL2.search(txt)
+            ):
+                col_esp_indices.add(c_idx)
+                col_ignorar_km.add(c_idx)
+
+            if "PLACA" in txt or "CAMINH" in txt or "VEIC" in txt or "VEÍC" in txt:
+                col_ignorar_km.add(c_idx)
+
+            if "FAIXA" in txt:
+                col_faixa_indices.add(c_idx)
+                col_ignorar_km.add(c_idx)
+            elif RE_CABINE_HDR.search(txt):
+                col_faixa_indices.add(c_idx)
+                col_cabine_indices.add(c_idx)
+                col_ignorar_km.add(c_idx)
+
+            if eh_cabecalho_tabela and RE_EQUIPE_ROTULO_EXATO.match(txt):
+                col_equipe_indices.add(c_idx)
+                col_ignorar_km.add(c_idx)
+
+            if any(k in txt for k in TERMOS_IGNORAR_KM):
+                col_ignorar_km.add(c_idx)
+
+            if "ESTACA" in txt or RE_KM_HDR_XL.search(txt):
+                col_km_indices.add(c_idx)
+
+    return (
+        sorted(col_esp_indices),
+        sorted(col_km_indices),
+        sorted(col_faixa_indices),
+        col_cabine_indices,
+        sorted(col_equipe_indices),
+        col_ignorar_km,
+    )
+
+
+def _extrair_equipe_matriz_excel(matriz, col_equipe_indices):
+    """Detecta a equipe em cabeçalhos (mesma célula, célula à direita ou abaixo) ou em colunas de tabela Excel."""
+    n_rows = len(matriz)
+
+    for r_idx, row_vals in enumerate(matriz):
+        row_upper = " ".join(str(v).strip().upper() for v in row_vals if not _eh_nulo(v))
+        eh_cabecalho_tabela = "PLACA" in row_upper and ("ESTACA" in row_upper or "KM" in row_upper)
+
+        for c_idx, val in enumerate(row_vals):
+            if _eh_nulo(val) or not isinstance(val, str):
+                continue
+            txt = val.strip()
+            if not txt or not RE_EQUIPE_PREFIXO.search(txt):
+                continue
+
+            if RE_EQUIPE_ROTULO_EXATO.match(txt):
+                if not eh_cabecalho_tabela:
+                    # 1. Busca à direita (pulando células mescladas vazias)
+                    for c_next in range(c_idx + 1, min(len(row_vals), c_idx + 6)):
+                        cand_raw = row_vals[c_next]
+                        if _eh_nulo(cand_raw):
+                            continue
+                        if isinstance(cand_raw, str) and _eh_rotulo_outro_campo(cand_raw):
+                            break
+                        eq = normalizar_equipe(cand_raw)
+                        if eq:
+                            return eq
+                        break
+
+                    # 2. Busca imediatamente abaixo (layout vertical de bloco de cabeçalho)
+                    for r_next in range(r_idx + 1, min(n_rows, r_idx + 3)):
+                        if c_idx >= len(matriz[r_next]):
+                            continue
+                        cand_raw = matriz[r_next][c_idx]
+                        if _eh_nulo(cand_raw):
+                            continue
+                        if isinstance(cand_raw, str) and _eh_rotulo_outro_campo(cand_raw):
+                            break
+                        eq = normalizar_equipe(cand_raw)
+                        if eq:
+                            return eq
+                        break
+            else:
+                eq = detectar_equipe(txt)
+                if eq:
+                    return eq
+
+    if col_equipe_indices:
+        contagem = Counter()
+        for row_vals in matriz:
+            for c_eq in col_equipe_indices:
+                if c_eq < len(row_vals) and not _eh_nulo(row_vals[c_eq]):
+                    eq = normalizar_equipe(row_vals[c_eq])
+                    if eq:
+                        contagem[eq] += 1
+        if contagem:
+            return contagem.most_common(1)[0][0]
+
+    return ""
+
+
+def ler_dados_excel(caminho_xlsx: str):
+    if pd is None:
+        raise ImportError("A biblioteca 'pandas' é necessária.")
+
+    registros = []
+    data_producao = None
+    codigo_projeto = None
+    espessura_encontrada = None
+    equipe_encontrada = ""
+
+    with pd.ExcelFile(caminho_xlsx) as xls:
+        codigo_proj_aba_fallback = None
+        equipe_aba_fallback = ""
+        for sheet_name in xls.sheet_names:
+            if not codigo_proj_aba_fallback:
+                codigo_proj_aba_fallback = detectar_projeto(str(sheet_name))
+            if not equipe_aba_fallback:
+                equipe_aba_fallback = detectar_equipe_nome_arquivo(str(sheet_name))
+
+            df = pd.read_excel(xls, sheet_name=sheet_name, header=None)
+            matriz = df.to_numpy(dtype=object)
+            if matriz.size == 0:
+                continue
+
+            if not codigo_projeto:
+                linhas_texto_aba = []
+                for row_scan in matriz:
+                    celulas_txt = []
+                    for v_scan in row_scan:
+                        if _eh_nulo(v_scan):
+                            continue
+                        if isinstance(v_scan, float) and v_scan.is_integer():
+                            celulas_txt.append(str(int(v_scan)))
+                        else:
+                            celulas_txt.append(str(v_scan).strip())
+                    if celulas_txt:
+                        linhas_texto_aba.append(" ".join(celulas_txt))
+                codigo_projeto = detectar_projeto("\n".join(linhas_texto_aba))
+
+            (
+                col_esp_indices,
+                col_km_indices,
+                col_faixa_indices,
+                col_cabine_set,
+                col_equipe_indices,
+                col_ignorar_km,
+            ) = _identificar_colunas_excel(matriz[:30])
+
+            if not equipe_encontrada:
+                equipe_encontrada = _extrair_equipe_matriz_excel(matriz, col_equipe_indices)
+
+            col_esp_set = set(col_esp_indices)
+            col_km_set = set(col_km_indices)
+
+            sentido_atual = "LESTE"
+            faixa_atual = "1"
+            espessura_aba = None
+            ultima_espessura_valida = None
+
+            for vals_raw in matriz:
+                linha_vals = [str(v).strip() for v in vals_raw if not _eh_nulo(v)]
+                if not linha_vals:
+                    continue
+
+                linha_str = " ".join(linha_vals)
+                upper_linha = linha_str.upper()
+
+                if not data_producao:
+                    for val in vals_raw:
+                        if isinstance(val, (datetime.datetime, datetime.date, pd.Timestamp)):
+                            data_producao = pd.to_datetime(val).to_pydatetime()
+                            break
+                    if not data_producao:
+                        m_data = RE_DATA.search(linha_str)
+                        if m_data:
+                            with suppress(ValueError):
+                                data_producao = datetime.datetime.strptime(m_data.group(1), "%d/%m/%Y")
+
+                if not codigo_projeto:
+                    codigo_projeto = detectar_projeto(linha_str)
+
+                if not equipe_encontrada:
+                    equipe_encontrada = detectar_equipe(linha_str)
+
+                esp_cand = extrair_espessura_texto(linha_str)
+                if esp_cand is not None:
+                    espessura_aba = esp_cand
+                    ultima_espessura_valida = esp_cand
+                    if espessura_encontrada is None:
+                        espessura_encontrada = esp_cand
+
+                eh_linha_cabecalho = "PLACA" in upper_linha and ("ESTACA" in upper_linha or "KM" in upper_linha)
+
+                if not eh_linha_cabecalho:
+                    for s in SENTIDOS_VALIDOS:
+                        if s in upper_linha:
+                            sentido_atual = s
+                            break
+
+                    faixa_linha = detectar_faixa(linha_str, faixa_atual)
+                    for c_fx in col_faixa_indices:
+                        if c_fx < len(vals_raw) and not _eh_nulo(vals_raw[c_fx]):
+                            raw_fx = vals_raw[c_fx]
+                            val_fx = str(raw_fx).strip().upper()
+                            if val_fx and val_fx not in ("FAIXA", "CABINE", "CAB", "CAB.", "AVI", "NAN", "-"):
+                                faixa_linha = normalizar_faixa(
+                                    raw_fx,
+                                    faixa_linha,
+                                    eh_cabine=(c_fx in col_cabine_set),
+                                )
+                                break
+                    faixa_atual = faixa_linha
+
+                placa_encontrada = None
+                kms_prioritarios = []
+                kms_formato_mais = []
+                kms_gerais = []
+                esp_col = None
+
+                for c_esp in col_esp_indices:
+                    if c_esp < len(vals_raw) and not _eh_nulo(vals_raw[c_esp]):
+                        val_esp_norm = normalizar_espessura(vals_raw[c_esp])
+                        if val_esp_norm is not None:
+                            esp_col = val_esp_norm
+                            if val_esp_norm != '"':
+                                ultima_espessura_valida = val_esp_norm
+                                if espessura_encontrada is None:
+                                    espessura_encontrada = val_esp_norm
+                            break
+
+                for c_idx, val in enumerate(vals_raw):
+                    if _eh_nulo(val) or c_idx in col_esp_set:
+                        continue
+
+                    s_val = str(val).strip()
+                    if not placa_encontrada:
+                        pl = _formatar_placa_token(s_val)
+                        if not pl:
+                            m_pl_cel = RE_PLACA_INLINE.search(corrigir_placa(s_val))
+                            if m_pl_cel:
+                                pl = _formatar_placa_token(m_pl_cel.group(1))
+                        if pl:
+                            placa_encontrada = pl
+                            continue
+
+                    if c_idx in col_ignorar_km:
+                        continue
+
+                    try:
+                        val_m = parse_km_para_metros(val if isinstance(val, (int, float)) else s_val)
+                        if val_m > 0:
+                            if c_idx in col_km_set and val_m not in kms_prioritarios:
+                                kms_prioritarios.append(val_m)
+                            if isinstance(val, str) and "+" in s_val and val_m not in kms_formato_mais:
+                                kms_formato_mais.append(val_m)
+                            if val_m not in kms_gerais:
+                                kms_gerais.append(val_m)
+                    except ValueError:
+                        if isinstance(val, str) and "+" in s_val:
+                            for km_str in RE_KM_INLINE.findall(s_val):
+                                with suppress(ValueError):
+                                    val_m = parse_km_para_metros(km_str)
+                                    if val_m > 0:
+                                        if c_idx in col_km_set and val_m not in kms_prioritarios:
+                                            kms_prioritarios.append(val_m)
+                                        if val_m not in kms_formato_mais:
+                                            kms_formato_mais.append(val_m)
+                                        if val_m not in kms_gerais:
+                                            kms_gerais.append(val_m)
+
+                if len(kms_prioritarios) >= 2:
+                    kms = kms_prioritarios
+                elif len(kms_formato_mais) >= 2:
+                    kms = kms_formato_mais
+                else:
+                    kms = kms_gerais
+
+                if esp_col is None and not col_esp_indices:
+                    for val in vals_raw:
+                        if _eh_nulo(val):
+                            continue
+                        s_val = str(val).strip()
+                        if s_val in ('"', "”", "“"):
+                            esp_col = '"'
+                            break
+                        if RE_UNID_CM_MM.search(s_val):
+                            val_esp_norm = normalizar_espessura(s_val)
+                            if val_esp_norm is not None:
+                                esp_col = val_esp_norm
+                                ultima_espessura_valida = val_esp_norm
+                                if espessura_encontrada is None:
+                                    espessura_encontrada = val_esp_norm
+                                break
+
+                if placa_encontrada and len(kms) >= 2:
+                    esp_final_reg = (
+                        esp_col
+                        if esp_col is not None
+                        else (ultima_espessura_valida or espessura_aba or espessura_encontrada)
+                    )
+                    registros.append({
+                        "placa": placa_encontrada,
+                        "km_ini_m": kms[0],
+                        "km_fim_m": kms[1],
+                        "sentido": sentido_atual,
+                        "faixa": normalizar_faixa(faixa_atual, "1"),
+                        "espessura": esp_final_reg,
+                    })
+
+    if not codigo_projeto:
+        codigo_projeto = codigo_proj_aba_fallback
+
+    if not equipe_encontrada:
+        equipe_encontrada = equipe_aba_fallback
+
+    if espessura_encontrada is None:
+        espessura_encontrada = next(
+            (r["espessura"] for r in registros if isinstance(r.get("espessura"), (int, float))),
+            None,
+        )
+
+    return equipe_encontrada, data_producao, codigo_projeto, espessura_encontrada, registros
+
+
+def extrair_dados_documento(caminho_doc: str):
+    ext = os.path.splitext(caminho_doc)[1].lower()
+    nome_arquivo = os.path.splitext(os.path.basename(caminho_doc))[0]
+
+    if ext in (".xlsx", ".xls"):
+        equipe, data_p, proj, esp, registros = ler_dados_excel(caminho_doc)
+        if not proj:
+            proj = detectar_projeto(nome_arquivo)
+        if not equipe:
+            equipe = detectar_equipe_nome_arquivo(nome_arquivo)
+        if not registros:
+            raise ValueError(
+                "O arquivo Excel foi aberto, mas não foram encontrados lançamentos"
+                " válidos.\nCertifique-se de que a planilha possui colunas com as"
+                " Placas dos caminhões e as Quilometragens (KM)."
+            )
+        return data_p, proj, esp, equipe, registros
+
+    if ext == ".docx":
+        texto_completo = ler_texto_word(caminho_doc)
+    elif ext == ".pdf":
+        texto_completo = ler_texto_pdf(caminho_doc)
+    else:
+        raise ValueError("Formato não suportado. Selecione Excel, Word ou PDF.")
+
+    if not texto_completo.strip():
+        raise ValueError("O documento selecionado está vazio.")
+
+    data_p, proj, esp, equipe, registros = extrair_dados_texto_geral(texto_completo)
+    if not proj:
+        proj = detectar_projeto(nome_arquivo)
+    if not equipe:
+        equipe = detectar_equipe_nome_arquivo(nome_arquivo)
+    if not registros:
+        raise ValueError(
+            "Não foi possível localizar lançamentos (Placa + KM) neste documento.\nVerifique"
+            " se o documento contém as placas dos caminhões e as quilometragens."
+        )
+
+    return data_p, proj, esp, equipe, registros
+
+
+# ==============================================================================
+# CÁLCULO DE AMOSTRAGEM E SUBTRECHOS (NORMA PROC–IBR–ROD 101/2020)
+# ==============================================================================
+
+def _limpar_pista(sentido) -> str:
+    return str(sentido).replace("PISTA ", "").replace("PISTA", "").strip()
+
+
+def buscar_dados_trecho(registros_indexados, km_ini_m: int, km_fim_m: int):
+    sub_lo, sub_hi = (km_ini_m, km_fim_m) if km_ini_m <= km_fim_m else (km_fim_m, km_ini_m)
+    melhor_sobreposicao = -1
+    melhor_reg = None
+
+    for reg_lo, reg_hi, reg in registros_indexados:
+        if reg_lo <= sub_lo and sub_hi <= reg_hi:
+            return reg["placa"], reg["sentido"], normalizar_faixa(reg["faixa"], "1"), reg.get("espessura")
+        sobreposicao = min(sub_hi, reg_hi) - max(sub_lo, reg_lo)
+        if sobreposicao > melhor_sobreposicao:
+            melhor_sobreposicao = sobreposicao
+            melhor_reg = reg
+
+    if melhor_reg is not None and melhor_sobreposicao > 0:
+        return (
+            melhor_reg["placa"],
+            melhor_reg["sentido"],
+            normalizar_faixa(melhor_reg["faixa"], "1"),
+            melhor_reg.get("espessura"),
+        )
+
+    meio_sub = (sub_lo + sub_hi) * 0.5
+    _, _, mais_proximo = min(
+        registros_indexados,
+        key=lambda item: min(abs(item[0] - meio_sub), abs(item[1] - meio_sub)),
+    )
+    return (
+        mais_proximo["placa"],
+        mais_proximo["sentido"],
+        normalizar_faixa(mais_proximo["faixa"], "1"),
+        mais_proximo.get("espessura"),
+    )
+
+
+def _eh_espessura_10cm(esp) -> bool:
+    return isinstance(esp, (int, float)) and abs(float(esp) - 10.0) <= 0.6
+
+
+def _segmentos_batem(lo_a: int, hi_a: int, lo_b: int, hi_b: int) -> bool:
+    if lo_a == lo_b and hi_a == hi_b:
+        return True
+    overlap = min(hi_a, hi_b) - max(lo_a, lo_b)
+    if overlap <= 0:
+        return False
+    menor_ext = min(hi_a - lo_a, hi_b - lo_b)
+    return True if menor_ext == 0 else (overlap / menor_ext) >= 0.5
+
+
+def _gerar_blocos_continuos(registros, tolerancia_m: int = 5, apenas_continuidade_km: bool = False):
+    if not registros:
+        return []
+    blocos = []
+    bloco_atual = [registros[0]]
+    for reg in registros[1:]:
+        ant = bloco_atual[-1]
+        continua_km = abs(reg["km_ini_m"] - ant["km_fim_m"]) <= tolerancia_m
+        if apenas_continuidade_km:
+            deve_continuar = continua_km
+        else:
+            mesma_pista = str(reg.get("sentido", "")).strip().upper() == str(ant.get("sentido", "")).strip().upper()
+            mesma_faixa = normalizar_faixa(reg.get("faixa"), "1") == normalizar_faixa(ant.get("faixa"), "1")
+            deve_continuar = continua_km and mesma_pista and mesma_faixa
+
+        if deve_continuar:
+            bloco_atual.append(reg)
+        else:
+            blocos.append(bloco_atual)
+            bloco_atual = [reg]
+    blocos.append(bloco_atual)
+    return blocos
+
+
+def _processar_bloco_100m(
+    bloco_regs,
+    qntd_inicial: int,
+    passo_m: int = 100,
+    diff_ensaio_m: int = 30,
+    estrito_100m: bool = False,
+):
+    primeiro_km = bloco_regs[0]["km_ini_m"]
+    ultimo_km = bloco_regs[-1]["km_fim_m"]
+    if primeiro_km == ultimo_km:
+        return [], qntd_inicial
+
+    registros_indexados = [
+        (min(r["km_ini_m"], r["km_fim_m"]), max(r["km_ini_m"], r["km_fim_m"]), r)
+        for r in bloco_regs
+    ]
+
+    direcao = 1 if ultimo_km > primeiro_km else -1
+    linhas = []
+    atual_m = primeiro_km
+    qntd = qntd_inicial
+
+    while (ultimo_km - atual_m) * direcao > 0:
+        restante = abs(ultimo_km - atual_m)
+        if restante < passo_m:
+            if estrito_100m or restante <= 50:
+                break
+            prox_m = ultimo_km
+            continuar = False
+        else:
+            prox_m = atual_m + direcao * passo_m
+            continuar = True
+
+        ensaio_m = int(round((atual_m + direcao * diff_ensaio_m) / 10.0) * 10)
+        placa, sentido, faixa, esp = buscar_dados_trecho(registros_indexados, atual_m, prox_m)
+        linhas.append({
+            "qntd": qntd,
+            "placa": placa,
+            "estaca_ini": formatar_km(atual_m),
+            "estaca_fim": formatar_km(prox_m),
+            "pista": _limpar_pista(sentido),
+            "faixa": faixa,
+            "espessura": esp,
+            "estaca_ensaio": formatar_km(ensaio_m),
+        })
+        qntd += 1
+        if not continuar:
+            break
+        atual_m = prox_m
+
+    return linhas, qntd
+
+
+def _escolher_estaca_unica_866(alvo_m: float, lo_m: int, hi_m: int, usadas: set) -> int:
+    """Retorna uma estaca de ensaio não repetida, priorizando múltiplos de 10 m dentro de [lo_m, hi_m]."""
+    if lo_m > hi_m:
+        lo_m, hi_m = hi_m, lo_m
+
+    p10 = ((lo_m + 9) // 10) * 10
+    u10 = (hi_m // 10) * 10
+    if p10 <= u10:
+        cands_10 = [m for m in range(p10, u10 + 1, 10) if m not in usadas]
+        if cands_10:
+            return min(cands_10, key=lambda m: (abs(m - alvo_m), m))
+
+    p5 = ((lo_m + 4) // 5) * 5
+    u5 = (hi_m // 5) * 5
+    if p5 <= u5:
+        cands_5 = [m for m in range(p5, u5 + 1, 5) if m not in usadas]
+        if cands_5:
+            return min(cands_5, key=lambda m: (abs(m - alvo_m), m))
+
+    cands_1 = [m for m in range(lo_m, hi_m + 1) if m not in usadas]
+    if cands_1:
+        return min(cands_1, key=lambda m: (abs(m - alvo_m), m))
+
+    base_10 = int(round(alvo_m / 10.0) * 10)
+    k = 0
+    while True:
+        cand_up = base_10 + k * 10
+        if cand_up not in usadas:
+            return cand_up
+        cand_dn = base_10 - k * 10
+        if cand_dn >= 0 and cand_dn not in usadas:
+            return cand_dn
+        k += 1
+
+
+def _gerar_ensaios_866(registros):
+    """Regra do Projeto 866 BASE NEGRA por quantidade de caminhões únicos:
+    - 1 caminhão: 2 ensaios dividindo o lançamento em 2 partes iguais.
+    - 2 a 5 caminhões: 5 ensaios distribuídos uniformemente (extras nos de maior extensão).
+    - > 5 caminhões: 1 ensaio por caminhão único, sem repetir placa.
+    - Garante que nenhum ensaio da 866 repita a mesma estaca de ensaio.
+    """
+    if not registros:
+        return []
+
+    grupos_por_placa = {}
+    for reg in registros:
+        grupos_por_placa.setdefault(reg["placa"], []).append(reg)
+
+    caminhoes = list(grupos_por_placa.values())
+    qtd_caminhoes = len(caminhoes)
+
+    if qtd_caminhoes == 1:
+        ensaios_por_caminhao = [2]
+    elif 2 <= qtd_caminhoes <= 5:
+        base, resto = divmod(5, qtd_caminhoes)
+        ensaios_por_caminhao = [base] * qtd_caminhoes
+        if resto > 0:
+            ordem_extensao = sorted(
+                range(qtd_caminhoes),
+                key=lambda i: (-sum(abs(r["km_fim_m"] - r["km_ini_m"]) for r in caminhoes[i]), i),
+            )
+            for idx_extra in ordem_extensao[:resto]:
+                ensaios_por_caminhao[idx_extra] += 1
+    else:
+        ensaios_por_caminhao = [1] * qtd_caminhoes
+
+    slots = []
+    for lancamentos, qtd_ens in zip(caminhoes, ensaios_por_caminhao):
+        n_lanc = len(lancamentos)
+        if qtd_ens <= n_lanc:
+            indices_escolhidos = sorted(
+                sorted(
+                    range(n_lanc),
+                    key=lambda i: (-abs(lancamentos[i]["km_fim_m"] - lancamentos[i]["km_ini_m"]), i),
+                )[:qtd_ens]
+            )
+            alocacao_lancs = [(lancamentos[i], 1) for i in indices_escolhidos]
+        else:
+            base_l, resto_l = divmod(qtd_ens, n_lanc)
+            sub_counts = [base_l] * n_lanc
+            if resto_l > 0:
+                ordem_l = sorted(
+                    range(n_lanc),
+                    key=lambda i: (-abs(lancamentos[i]["km_fim_m"] - lancamentos[i]["km_ini_m"]), i),
+                )
+                for idx_l in ordem_l[:resto_l]:
+                    sub_counts[idx_l] += 1
+            alocacao_lancs = list(zip(lancamentos, sub_counts))
+
+        for reg, sub_qtd in alocacao_lancs:
+            ini_m, fim_m = reg["km_ini_m"], reg["km_fim_m"]
+            delta_m = fim_m - ini_m
+            pista_limpa = _limpar_pista(reg["sentido"])
+            faixa_limpa = normalizar_faixa(reg.get("faixa"), "1")
+            esp = reg.get("espessura")
+
+            for j in range(sub_qtd):
+                sub_ini = ini_m + (delta_m * j) / sub_qtd
+                sub_fim = ini_m + (delta_m * (j + 1)) / sub_qtd
+                slots.append({
+                    "placa": reg["placa"],
+                    "sub_ini": sub_ini,
+                    "sub_fim": sub_fim,
+                    "pista": pista_limpa,
+                    "faixa": faixa_limpa,
+                    "espessura": esp,
+                })
+
+    estacas_usadas = set()
+    estacas_escolhidas = {}
+    ordem_atribuicao = sorted(
+        range(len(slots)),
+        key=lambda i: (abs(slots[i]["sub_fim"] - slots[i]["sub_ini"]), i),
+    )
+
+    for idx in ordem_atribuicao:
+        slot = slots[idx]
+        lo_m = int(round(min(slot["sub_ini"], slot["sub_fim"])))
+        hi_m = int(round(max(slot["sub_ini"], slot["sub_fim"])))
+        alvo_m = (slot["sub_ini"] + slot["sub_fim"]) * 0.5
+        ensaio_m = _escolher_estaca_unica_866(alvo_m, lo_m, hi_m, estacas_usadas)
+        estacas_usadas.add(ensaio_m)
+        estacas_escolhidas[idx] = ensaio_m
+
+    linhas = []
+    for idx, slot in enumerate(slots):
+        linhas.append({
+            "qntd": idx + 1,
+            "placa": slot["placa"],
+            "estaca_ini": formatar_km(int(round(slot["sub_ini"]))),
+            "estaca_fim": formatar_km(int(round(slot["sub_fim"]))),
+            "pista": slot["pista"],
+            "faixa": slot["faixa"],
+            "espessura": slot["espessura"],
+            "estaca_ensaio": formatar_km(estacas_escolhidas[idx]),
+        })
+
+    return linhas
+
+
+def _montar_linha_889(placa: str, reg, esp_val, ensaio_val: str):
+    return {
+        "placa": placa,
+        "estaca_ini": formatar_km(reg["km_ini_m"]),
+        "estaca_fim": formatar_km(reg["km_fim_m"]),
+        "pista": _limpar_pista(reg["sentido"]),
+        "faixa": normalizar_faixa(reg.get("faixa"), "1"),
+        "espessura": esp_val,
+        "estaca_ensaio": ensaio_val,
+    }
+
+
+def gerar_subtrechos(registros, projeto_tipo="818", passo_m: int = 100, diff_ensaio_m: int = 30):
+    cod_proj = RE_NON_DIGIT.sub("", str(projeto_tipo)) or "818"
+
+    if cod_proj == "866":
+        return _gerar_ensaios_866(registros)
+
+    if cod_proj in ("889", "804"):
+        grupos_por_placa = {}
+        for reg in registros:
+            grupos_por_placa.setdefault(reg["placa"], []).append(reg)
+
+        segmentos_map = []
+        segmentos_ensaiados_10cm = []
+
+        for placa, lancamentos in grupos_por_placa.items():
+            lancamentos_10cm = [r for r in lancamentos if _eh_espessura_10cm(r.get("espessura"))]
+
+            if lancamentos_10cm:
+                reg_batendo = None
+                seg_alvo = None
+                for reg in lancamentos_10cm:
+                    lo_atual, hi_atual = min(reg["km_ini_m"], reg["km_fim_m"]), max(reg["km_ini_m"], reg["km_fim_m"])
+                    seg_alvo = next(
+                        (
+                            seg for seg in segmentos_ensaiados_10cm
+                            if len(seg["entradas"]) < 2 and _segmentos_batem(lo_atual, hi_atual, seg["lo"], seg["hi"])
+                        ),
+                        None,
+                    )
+                    if seg_alvo is not None:
+                        reg_batendo = reg
+                        break
+
+                if reg_batendo is not None:
+                    seg_alvo["entradas"].append(_montar_linha_889(placa, reg_batendo, '"', seg_alvo["ensaio"]))
+                    continue
+
+                reg_escolhido = max(lancamentos_10cm, key=lambda r: abs(r["km_fim_m"] - r["km_ini_m"]))
+                ini_m, fim_m = reg_escolhido["km_ini_m"], reg_escolhido["km_fim_m"]
+                ensaio_val = formatar_km(int(((ini_m + fim_m) / 2.0 + 5) // 10) * 10)
+                esp_val = reg_escolhido.get("espessura") if reg_escolhido.get("espessura") is not None else 10.0
+
+                novo_seg = {
+                    "lo": min(ini_m, fim_m),
+                    "hi": max(ini_m, fim_m),
+                    "ensaio": ensaio_val,
+                    "entradas": [_montar_linha_889(placa, reg_escolhido, esp_val, ensaio_val)],
+                }
+                segmentos_ensaiados_10cm.append(novo_seg)
+                segmentos_map.append(novo_seg)
+            else:
+                reg_escolhido = max(lancamentos, key=lambda r: abs(r["km_fim_m"] - r["km_ini_m"]))
+                ini_m, fim_m = reg_escolhido["km_ini_m"], reg_escolhido["km_fim_m"]
+                ensaio_val = formatar_km(int(((ini_m + fim_m) / 2.0 + 5) // 10) * 10)
+                segmentos_map.append({
+                    "lo": min(ini_m, fim_m),
+                    "hi": max(ini_m, fim_m),
+                    "ensaio": ensaio_val,
+                    "entradas": [_montar_linha_889(placa, reg_escolhido, reg_escolhido.get("espessura"), ensaio_val)],
+                })
+
+        linhas = []
+        for seg in segmentos_map:
+            for entrada in seg["entradas"]:
+                entrada["qntd"] = len(linhas) + 1
+                linhas.append(entrada)
+        return linhas
+
+    if cod_proj in ("818", "915"):
+        linhas = []
+        qntd = 1
+        for bloco in _gerar_blocos_continuos(registros, tolerancia_m=5, apenas_continuidade_km=True):
+            linhas_bloco, qntd = _processar_bloco_100m(
+                bloco,
+                qntd,
+                passo_m=passo_m,
+                diff_ensaio_m=diff_ensaio_m,
+                estrito_100m=True,
+            )
+            linhas.extend(linhas_bloco)
+        return linhas
+
+    linhas, _ = _processar_bloco_100m(registros, 1, passo_m=passo_m, diff_ensaio_m=diff_ensaio_m, estrito_100m=False)
+    return linhas
+
+
+# ==============================================================================
+# ALINHAMENTO DE FUROS ENTRE 866 (CAMADA INFERIOR) E 889 / 804 (CAMADA SUPERIOR)
+# ==============================================================================
+
+def _obter_codigo_projeto(tarefa) -> str:
+    return RE_NON_DIGIT.sub("", str(tarefa.get("projeto_tipo") or tarefa.get("codigo_projeto") or "")) or "818"
+
+
+def _construir_unidades_ensaio(tarefa_idx: int, linhas, cod_proj: str):
+    """Agrupa linhas que representam o mesmo furo (como pares agrupados de 10 cm no projeto 889)."""
+    unidades = []
+    for linha in linhas:
+        est_txt = str(linha.get("estaca_ensaio") or "").strip()
+        if not est_txt:
+            continue
+        try:
+            ini_m = parse_km_para_metros(linha["estaca_ini"])
+            fim_m = parse_km_para_metros(linha["estaca_fim"])
+            ens_m = parse_km_para_metros(est_txt)
+        except ValueError:
+            continue
+
+        lo, hi = (ini_m, fim_m) if ini_m <= fim_m else (fim_m, ini_m)
+        pista = _limpar_pista(linha.get("pista", "")).upper()
+        faixa = normalizar_faixa(linha.get("faixa"), "1")
+        travada = bool(linha.get("trava_ensaio"))
+
+        if (
+            cod_proj in ("889", "804")
+            and linha.get("espessura") == '"'
+            and unidades
+            and unidades[-1]["pista"] == pista
+            and unidades[-1]["faixa"] == faixa
+            and unidades[-1]["ensaio_m"] == ens_m
+        ):
+            ant = unidades[-1]
+            inter_lo = max(ant["lo"], lo)
+            inter_hi = min(ant["hi"], hi)
+            if inter_lo <= inter_hi:
+                ant["lo"], ant["hi"] = inter_lo, inter_hi
+            ant["linhas"].append(linha)
+            ant["travada"] = ant["travada"] or travada
+            continue
+
+        unidades.append({
+            "id": (tarefa_idx, len(unidades)),
+            "tarefa_idx": tarefa_idx,
+            "pista": pista,
+            "faixa": faixa,
+            "lo": lo,
+            "hi": hi,
+            "ensaio_m": ens_m,
+            "travada": travada,
+            "fixada_alinhamento": False,
+            "linhas": [linha],
+        })
+
+    return unidades
+
+
+def _calcular_alvo_alinhamento(u866, usup, tolerancia_m: int):
+    """Determina a melhor estaca alinhada dentro da interseção dos trechos da 866 e da 889/804."""
+    if u866["pista"] != usup["pista"] or u866["faixa"] != usup["faixa"]:
+        return None
+
+    ens_866 = u866["ensaio_m"]
+    ens_sup = usup["ensaio_m"]
+    dist_orig = abs(ens_866 - ens_sup)
+    if dist_orig > tolerancia_m:
+        return None
+
+    lo_inter = max(u866["lo"], usup["lo"])
+    hi_inter = min(u866["hi"], usup["hi"])
+    if lo_inter > hi_inter:
+        return None
+
+    if ens_866 == ens_sup:
+        return (0, ens_866, 0)
+
+    u866_bloqueada = u866["travada"] or u866["fixada_alinhamento"]
+    usup_bloqueada = usup["travada"]
+
+    if not usup_bloqueada and lo_inter <= ens_866 <= hi_inter:
+        return (1, ens_866, dist_orig)
+
+    if not u866_bloqueada and lo_inter <= ens_sup <= hi_inter:
+        return (2, ens_sup, dist_orig)
+
+    if not u866_bloqueada and not usup_bloqueada:
+        primeiro_10 = ((lo_inter + 9) // 10) * 10
+        ultimo_10 = (hi_inter // 10) * 10
+        if primeiro_10 <= ultimo_10:
+            alvo_ideal = (ens_866 + ens_sup) * 0.5
+            cand_10 = int(round(alvo_ideal / 10.0) * 10)
+            estaca_alvo = max(primeiro_10, min(ultimo_10, cand_10))
+        else:
+            estaca_alvo = int(round((lo_inter + hi_inter) * 0.5))
+
+        if abs(estaca_alvo - ens_866) <= tolerancia_m and abs(estaca_alvo - ens_sup) <= tolerancia_m:
+            desloc = abs(estaca_alvo - ens_866) + abs(estaca_alvo - ens_sup)
+            return (3, estaca_alvo, desloc)
+
+    return None
+
+
+def alinhar_ensaios_866_889_804(tarefas, tolerancia_m: int = TOLERANCIA_ALINHAMENTO_M) -> int:
+    """Alinha estacas de ensaio próximas entre fichas 866 (camada inferior) e 889/804 (camada superior)."""
+    for tarefa in tarefas:
+        tarefa["alinhados_count"] = 0
+        for linha in tarefa["linhas_planilha"]:
+            if "estaca_ensaio_orig" not in linha:
+                linha["estaca_ensaio_orig"] = linha.get("estaca_ensaio", "")
+            linha["estaca_ensaio"] = linha["estaca_ensaio_orig"]
+            linha["alinhado_com_866"] = False
+
+    indices_866 = [i for i, t in enumerate(tarefas) if _obter_codigo_projeto(t) == "866"]
+    indices_sup = [i for i, t in enumerate(tarefas) if _obter_codigo_projeto(t) in ("889", "804")]
+
+    if not indices_866 or not indices_sup:
+        return 0
+
+    unidades_866 = []
+    estacas_usadas_866 = {}
+    for idx_866 in indices_866:
+        unids = _construir_unidades_ensaio(idx_866, tarefas[idx_866]["linhas_planilha"], "866")
+        unidades_866.extend(unids)
+        estacas_usadas_866[idx_866] = Counter(u["ensaio_m"] for u in unids)
+
+    total_pares_alinhados = 0
+
+    for idx_sup in indices_sup:
+        cod_sup = _obter_codigo_projeto(tarefas[idx_sup])
+        unidades_sup = _construir_unidades_ensaio(idx_sup, tarefas[idx_sup]["linhas_planilha"], cod_sup)
+        if not unidades_sup:
+            continue
+
+        estacas_usadas_sup = Counter((u["pista"], u["faixa"], u["ensaio_m"]) for u in unidades_sup)
+
+        candidatos = []
+        for u866 in unidades_866:
+            for usup in unidades_sup:
+                res = _calcular_alvo_alinhamento(u866, usup, tolerancia_m)
+                if res is not None:
+                    prioridade, estaca_alvo, desloc_total = res
+                    dist_orig = abs(u866["ensaio_m"] - usup["ensaio_m"])
+                    candidatos.append((dist_orig, prioridade, desloc_total, u866, usup))
+
+        candidatos.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        usados_866_nesta_sup = set()
+        usados_sup = set()
+
+        for _, _, _, u866, usup in candidatos:
+            if u866["id"] in usados_866_nesta_sup or usup["id"] in usados_sup:
+                continue
+
+            res = _calcular_alvo_alinhamento(u866, usup, tolerancia_m)
+            if res is None:
+                continue
+            _, estaca_alvo, _ = res
+
+            chave_sup_nova = (usup["pista"], usup["faixa"], estaca_alvo)
+            chave_sup_ant = (usup["pista"], usup["faixa"], usup["ensaio_m"])
+            usadas_desta_866 = estacas_usadas_866[u866["tarefa_idx"]]
+
+            if estaca_alvo != usup["ensaio_m"] and estacas_usadas_sup[chave_sup_nova] > 0:
+                continue
+            if estaca_alvo != u866["ensaio_m"] and usadas_desta_866[estaca_alvo] > 0:
+                continue
+
+            estaca_fmt = formatar_km(estaca_alvo)
+
+            if estaca_alvo != usup["ensaio_m"]:
+                estacas_usadas_sup[chave_sup_ant] -= 1
+                estacas_usadas_sup[chave_sup_nova] += 1
+                usup["ensaio_m"] = estaca_alvo
+            for linha in usup["linhas"]:
+                linha["estaca_ensaio"] = estaca_fmt
+                linha["alinhado_com_866"] = True
+
+            if estaca_alvo != u866["ensaio_m"]:
+                usadas_desta_866[u866["ensaio_m"]] -= 1
+                usadas_desta_866[estaca_alvo] += 1
+                u866["ensaio_m"] = estaca_alvo
+            for linha in u866["linhas"]:
+                linha["estaca_ensaio"] = estaca_fmt
+                linha["alinhado_com_866"] = True
+
+            u866["fixada_alinhamento"] = True
+            usados_866_nesta_sup.add(u866["id"])
+            usados_sup.add(usup["id"])
+            total_pares_alinhados += 1
+
+    for tarefa in tarefas:
+        tarefa["alinhados_count"] = sum(
+            1 for linha in tarefa["linhas_planilha"] if linha.get("alinhado_com_866")
+        )
+
+    return total_pares_alinhados
+
+
+# ==============================================================================
+# GRAVAÇÃO DE PLANILHA (COM MARCAÇÃO À DIREITA DO ENCARREGADO) E CONVERSÃO PDF
+# ==============================================================================
+
+def _construir_mapas_mescladas(ws):
+    """Pré-calcula mapas O(1) para redirecionamento de células mescladas e última coluna mesclada."""
+    mapa_topo = {}
+    mapa_max_col = {}
+    for rng in ws.merged_cells.ranges:
+        top_left = (rng.min_row, rng.min_col)
+        max_col = rng.max_col
+        for r in range(rng.min_row, rng.max_row + 1):
+            for c in range(rng.min_col, rng.max_col + 1):
+                mapa_topo[(r, c)] = top_left
+                mapa_max_col[(r, c)] = max_col
+    return mapa_topo, mapa_max_col
+
+
+def _escrever_celula_segura(ws, row_idx: int, col_idx: int, valor, number_format: str = None, mapa_mescladas=None):
+    """Escreve em células normais ou mescladas redirecionando para a célula principal."""
+    if mapa_mescladas is not None:
+        target_row, target_col = mapa_mescladas.get((row_idx, col_idx), (row_idx, col_idx))
+    else:
+        target_row, target_col = row_idx, col_idx
+        if isinstance(ws.cell(row_idx, col_idx), openpyxl.cell.cell.MergedCell):
+            for rng in ws.merged_cells.ranges:
+                if rng.min_row <= row_idx <= rng.max_row and rng.min_col <= col_idx <= rng.max_col:
+                    target_row, target_col = rng.min_row, rng.min_col
+                    break
+
+    celula_destino = ws.cell(target_row, target_col)
+    celula_destino.value = valor
+    if number_format:
+        celula_destino.number_format = number_format
+
+
+def _ler_celula_segura(ws, row_idx: int, col_idx: int, mapa_mescladas=None) -> str:
+    if mapa_mescladas is not None:
+        r_t, c_t = mapa_mescladas.get((row_idx, col_idx), (row_idx, col_idx))
+        return str(ws.cell(r_t, c_t).value or "")
+    return str(ws.cell(row_idx, col_idx).value or "")
+
+
+def _marcar_projeto_no_bloco(ws, row_idx: int, col_ini: int, col_fim: int, proj_alvo: str, mapa_mescladas=None):
+    """Marca com ( X ) apenas o projeto selecionado dentro da faixa de colunas do quadro."""
+    for col_idx in range(col_ini, col_fim + 1):
+        val = str(ws.cell(row_idx, col_idx).value or "")
+        if not val.strip():
+            continue
+
+        m_mesma = RE_PROJ_COD.search(val)
+        if m_mesma and "(" in val and ")" in val:
+            marca = "( X )" if m_mesma.group(1) == proj_alvo else "(   )"
+            _escrever_celula_segura(ws, row_idx, col_idx, RE_CHECKBOX_VAZIO.sub(marca, val), mapa_mescladas=mapa_mescladas)
+            continue
+
+        if RE_CHECKBOX_VAZIO.fullmatch(val.strip()):
+            prev_val = _ler_celula_segura(ws, row_idx, max(col_ini, col_idx - 1), mapa_mescladas)
+            m_adj = RE_PROJ_COD.search(prev_val)
+            if not m_adj and col_idx + 1 <= col_fim:
+                next_val = _ler_celula_segura(ws, row_idx, col_idx + 1, mapa_mescladas)
+                m_adj = RE_PROJ_COD.search(next_val)
+            if m_adj:
+                marca = "( X )" if m_adj.group(1) == proj_alvo else "(   )"
+                _escrever_celula_segura(ws, row_idx, col_idx, marca, mapa_mescladas=mapa_mescladas)
+
+
+def _normalizar_sem_acento(texto: str) -> str:
+    """Remove acentos e converte o texto para maiúsculas ASCII para comparação robusta."""
+    nfd = unicodedata.normalize("NFD", str(texto or ""))
+    sem_acentos = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return sem_acentos.upper()
+
+
+def _extrair_tokens_encarregado(texto: str):
+    """Retorna os tokens relevantes de um nome de encarregado, removendo stopwords e símbolos."""
+    limpo = RE_CHECKBOX_GERAL.sub(" ", _normalizar_sem_acento(texto))
+    return [
+        tok for tok in RE_PALAVRAS_ALFANUM.findall(limpo)
+        if tok not in STOPWORDS_ENCARREGADO and (len(tok) >= 2 or tok.isdigit())
+    ]
+
+
+_PALAVRAS_BLOQUEIO_ENCARREGADO = {
+    "DATA", "PROJETO", "PROJ", "FICHA", "ENSAIO", "PRODUCAO", "NORMA", "PROC",
+    "IBR", "ROD", "RODOVIA", "CONTRATO", "CONCESSIONARIA", "LABORATORIO",
+    "PISTA", "FAIXA", "SENTIDO", "PLACA", "ESTACA", "INICIAL", "FINAL",
+    "ESPESSURA", "QNTD", "QTD", "ITEM", "818", "889", "804", "915", "866",
+    "GAP", "EGL", "RAP", "BASE", "NEGRA", "OBSERVACAO", "OBSERVACOES",
+}
+
+
+def _pontuar_correspondencia_encarregado(texto_celula: str, tokens_alvo):
+    """Retorna tupla de pontuação (nivel, qtd_comuns, -diferenca_tokens) ou (0, 0, 0) se não corresponder."""
+    if not tokens_alvo:
+        return (0, 0, 0)
+    tokens_cel = _extrair_tokens_encarregado(texto_celula)
+    if not tokens_cel:
+        return (0, 0, 0)
+    if any(tok in _PALAVRAS_BLOQUEIO_ENCARREGADO for tok in tokens_cel):
+        return (0, 0, 0)
+
+    if tokens_cel == tokens_alvo:
+        return (4, len(tokens_alvo), 0)
+
+    set_cel = set(tokens_cel)
+    set_alvo = set(tokens_alvo)
+    diff = abs(len(set_cel) - len(set_alvo))
+
+    if set_alvo.issubset(set_cel):
+        return (3, len(set_alvo), -diff)
+    if set_cel.issubset(set_alvo):
+        return (2, len(set_cel), -diff)
+
+    comuns_longos = [t for t in (set_cel & set_alvo) if len(t) >= 4]
+    if comuns_longos:
+        return (1, len(comuns_longos), -diff)
+
+    return (0, 0, 0)
+
+
+def _eh_celula_caixa_x(texto: str) -> bool:
+    """Identifica se o conteúdo de uma célula é uma caixa de marcação vazia, com X ou parênteses/colchetes."""
+    s = str(texto or "").strip()
+    if not s:
+        return True
+    if RE_CHECKBOX_GERAL.fullmatch(s):
+        return True
+    return s.upper() in ("X", "(X)", "[X]")
+
+
+def _aplicar_marca_na_celula_caixa(ws, r: int, c: int, marcar: bool, mapa_mescladas=None):
+    """Marca ou desmarca X em uma célula-caixa (preservando '()' ou '[]' se existirem)."""
+    atual = _ler_celula_segura(ws, r, c, mapa_mescladas).strip()
+    m_chk = RE_CHECKBOX_GERAL.fullmatch(atual)
+    if m_chk:
+        g1, g2 = m_chk.group(1), m_chk.group(2)
+        novo = f"{g1} X {g2}" if marcar else f"{g1}   {g2}"
+        _escrever_celula_segura(ws, r, c, novo, mapa_mescladas=mapa_mescladas)
+    else:
+        _escrever_celula_segura(ws, r, c, "X" if marcar else None, mapa_mescladas=mapa_mescladas)
+
+
+def _celulas_logicas_linha(ws, r: int, col_ini: int, col_fim: int, mapa_mescladas=None, mapa_max_col=None):
+    """Lista células lógicas (respeitando mesclagens) em uma linha dentro de [col_ini, col_fim]."""
+    itens = []
+    vistos = set()
+    c = col_ini
+    while c <= col_fim:
+        topo = mapa_mescladas.get((r, c), (r, c)) if mapa_mescladas is not None else (r, c)
+        c_min = topo[1]
+        c_max = mapa_max_col.get((r, c), c) if mapa_max_col is not None else c
+        if topo not in vistos:
+            vistos.add(topo)
+            itens.append({
+                "r": topo[0],
+                "c_min": c_min,
+                "c_max": c_max,
+                "val": str(ws.cell(topo[0], topo[1]).value or ""),
+            })
+        c = max(c + 1, c_max + 1)
+    return itens
+
+
+def _marcar_multiplos_checkboxes_celula(texto: str, tokens_alvo):
+    """Quando uma única célula contém várias opções (ex: 'NOME1 ( )   NOME2 ( )'),
+    prioriza SEMPRE a caixa à DIREITA de cada nome (texto antes do checkbox)."""
+    matches = list(RE_CHECKBOX_GERAL.finditer(texto))
+    if len(matches) < 2:
+        return None
+
+    scores_antes = []
+    for i, m in enumerate(matches):
+        ini_seg = matches[i - 1].end() if i > 0 else 0
+        seg = texto[ini_seg : m.start()]
+        scores_antes.append(_pontuar_correspondencia_encarregado(seg, tokens_alvo))
+
+    max_a = max(scores_antes)
+    if max_a[0] > 0:
+        idx_alvo = scores_antes.index(max_a)
+    else:
+        scores_depois = []
+        for i, m in enumerate(matches):
+            fim_seg = matches[i + 1].start() if i + 1 < len(matches) else len(texto)
+            seg = texto[m.end() : fim_seg]
+            scores_depois.append(_pontuar_correspondencia_encarregado(seg, tokens_alvo))
+        max_d = max(scores_depois)
+        if max_d[0] <= 0:
+            return None
+        idx_alvo = scores_depois.index(max_d)
+
+    partes = []
+    cursor = 0
+    for i, m in enumerate(matches):
+        partes.append(texto[cursor : m.start()])
+        g1, g2 = m.group(1), m.group(2)
+        partes.append(f"{g1} X {g2}" if i == idx_alvo else f"{g1}   {g2}")
+        cursor = m.end()
+    partes.append(texto[cursor:])
+    return "".join(partes)
+
+
+def _eh_celula_nome_encarregado(texto: str) -> bool:
+    """Retorna True se o texto parece um nome de encarregado (e não um rótulo de cabeçalho ou caixa)."""
+    s = str(texto or "").strip()
+    if not s or _eh_celula_caixa_x(s) or RE_EQUIPE_ROTULO_EXATO.match(s) or _eh_rotulo_outro_campo(s):
+        return False
+    tokens = _extrair_tokens_encarregado(s)
+    if not tokens:
+        return False
+    return not any(tok in _PALAVRAS_BLOQUEIO_ENCARREGADO for tok in tokens)
+
+
+def _marcar_encarregado_no_bloco(ws, quadro, equipe_alvo: str, mapa_mescladas=None, mapa_max_col=None) -> bool:
+    """Localiza o nome do encarregado no cabeçalho do quadro e marca X na caixa
+    imediatamente à DIREITA do nome correspondente, sem escrever na frente de EQUIPE."""
+    tokens_alvo = _extrair_tokens_encarregado(equipe_alvo)
+    if not tokens_alvo:
+        return False
+
+    col_ini = quadro["col_ini"]
+    col_fim = quadro["col_fim"]
+    col_fim_busca = min(ws.max_column or col_fim, col_fim + 1)
+    linha_proj = quadro["linha_proj"]
+    linha_data = quadro.get("linha_data")
+    col_data = quadro.get("col_data")
+    linha_cab_fim = quadro.get("linha_cabecalho_fim", max(1, quadro["linha_inicio_dados"] - 2))
+
+    melhor = None
+    for r in range(1, linha_cab_fim + 1):
+        if r == linha_proj:
+            continue
+
+        celulas = _celulas_logicas_linha(ws, r, col_ini, col_fim_busca, mapa_mescladas, mapa_max_col)
+        for idx_c, cel in enumerate(celulas):
+            val = cel["val"].strip()
+            if not val:
+                continue
+
+            matches_chk = list(RE_CHECKBOX_GERAL.finditer(val))
+            if len(matches_chk) >= 2:
+                novo_txt = _marcar_multiplos_checkboxes_celula(val, tokens_alvo)
+                if novo_txt is not None:
+                    cand = ((5, 1, 0), 3, "multi_celula", (cel["r"], cel["c_min"], novo_txt))
+                    if melhor is None or cand[:2] > melhor[:2]:
+                        melhor = cand
+                continue
+
+            if len(matches_chk) == 1 and not RE_CHECKBOX_GERAL.fullmatch(val):
+                score = _pontuar_correspondencia_encarregado(val, tokens_alvo)
+                if score[0] > 0:
+                    cand = (score, 2, "checkbox_mesma_celula", (r, cel, celulas))
+                    if melhor is None or cand[:2] > melhor[:2]:
+                        melhor = cand
+                continue
+
+            if not RE_CHECKBOX_GERAL.search(val) and not RE_EQUIPE_ROTULO_EXATO.match(val):
+                score = _pontuar_correspondencia_encarregado(val, tokens_alvo)
+                if score[0] > 0:
+                    cand = (score, 1, "celula_adjacente", (r, idx_c, celulas))
+                    if melhor is None or cand[:2] > melhor[:2]:
+                        melhor = cand
+
+    if melhor is None:
+        return False
+
+    _, _, tipo, dados = melhor
+
+    if tipo == "multi_celula":
+        r_alvo, c_alvo, novo_txt = dados
+        _escrever_celula_segura(ws, r_alvo, c_alvo, novo_txt, mapa_mescladas=mapa_mescladas)
+        return True
+
+    if tipo == "checkbox_mesma_celula":
+        r_alvo, cel_alvo, celulas_linha = dados
+        linhas_limpar = [r_alvo]
+        for r_viz in (r_alvo - 1, r_alvo + 1):
+            if 1 <= r_viz <= linha_cab_fim and r_viz != linha_proj:
+                cels_viz = _celulas_logicas_linha(ws, r_viz, col_ini, col_fim_busca, mapa_mescladas, mapa_max_col)
+                if any(
+                    len(RE_CHECKBOX_GERAL.findall(c_v["val"])) == 1 and _eh_celula_nome_encarregado(c_v["val"])
+                    for c_v in cels_viz
+                ):
+                    linhas_limpar.append(r_viz)
+
+        for r_l in linhas_limpar:
+            cels_l = celulas_linha if r_l == r_alvo else _celulas_logicas_linha(ws, r_l, col_ini, col_fim_busca, mapa_mescladas, mapa_max_col)
+            for c_item in cels_l:
+                v_i = c_item["val"]
+                if len(RE_CHECKBOX_GERAL.findall(v_i)) == 1 and _eh_celula_nome_encarregado(v_i):
+                    eh_alvo = (c_item["r"] == cel_alvo["r"] and c_item["c_min"] == cel_alvo["c_min"])
+                    novo_v = RE_CHECKBOX_GERAL.sub(
+                        (lambda m: f"{m.group(1)} X {m.group(2)}") if eh_alvo else (lambda m: f"{m.group(1)}   {m.group(2)}"),
+                        v_i,
+                    )
+                    _escrever_celula_segura(ws, c_item["r"], c_item["c_min"], novo_v, mapa_mescladas=mapa_mescladas)
+        return True
+
+    # Layout C: a caixa de marcação da equipe fica SEMPRE à DIREITA do nome do encarregado
+    r_alvo, idx_alvo, celulas_linha = dados
+    n_cels = len(celulas_linha)
+
+    caixa_alvo = None
+    if idx_alvo + 1 < n_cels:
+        cand_dir = celulas_linha[idx_alvo + 1]
+        eh_celula_data = (linha_data == cand_dir["r"] and col_data is not None and cand_dir["c_min"] <= col_data <= cand_dir["c_max"])
+        if not eh_celula_data and _eh_celula_caixa_x(cand_dir["val"]):
+            caixa_alvo = cand_dir
+
+    if caixa_alvo is None:
+        c_prox = celulas_linha[idx_alvo]["c_max"] + 1
+        if c_prox <= (ws.max_column or c_prox):
+            topo_p = mapa_mescladas.get((r_alvo, c_prox), (r_alvo, c_prox)) if mapa_mescladas is not None else (r_alvo, c_prox)
+            val_p = _ler_celula_segura(ws, topo_p[0], topo_p[1], mapa_mescladas)
+            if _eh_celula_caixa_x(val_p):
+                caixa_alvo = {"r": topo_p[0], "c_min": topo_p[1], "c_max": c_prox, "val": val_p}
+
+    if caixa_alvo is None:
+        return False
+
+    for r_l in range(max(1, r_alvo - 3), min(linha_cab_fim, r_alvo + 3) + 1):
+        if r_l == linha_proj:
+            continue
+        cels_l = celulas_linha if r_l == r_alvo else _celulas_logicas_linha(ws, r_l, col_ini, col_fim_busca, mapa_mescladas, mapa_max_col)
+        for i, cel_nome in enumerate(cels_l[:-1]):
+            if not _eh_celula_nome_encarregado(cel_nome["val"]):
+                continue
+            cx = cels_l[i + 1]
+            if cx["r"] == caixa_alvo["r"] and cx["c_min"] == caixa_alvo["c_min"]:
+                continue
+            eh_cel_data = (linha_data == cx["r"] and col_data is not None and cx["c_min"] <= col_data <= cx["c_max"])
+            if not eh_cel_data and _eh_celula_caixa_x(cx["val"]) and cx["val"].strip():
+                _aplicar_marca_na_celula_caixa(ws, cx["r"], cx["c_min"], False, mapa_mescladas=mapa_mescladas)
+
+    _aplicar_marca_na_celula_caixa(ws, caixa_alvo["r"], caixa_alvo["c_min"], True, mapa_mescladas=mapa_mescladas)
+    return True
+
+
+def _detectar_quadros_na_aba(ws, mapa_max_col=None):
+    """Detecta todos os quadros dispostos lado a lado (da esquerda para a direita) na mesma aba,
+    cada um com capacidade exata de 21 linhas (LINHAS_POR_QUADRO = 21)."""
+    max_r = ws.max_row or 60
+    max_c = ws.max_column or 100
+
+    grid = list(ws.iter_rows(min_row=1, max_row=max_r, min_col=1, max_col=max_c, values_only=True))
+
+    def _valor_celula(r: int, c: int) -> str:
+        if 1 <= r <= len(grid) and 1 <= c <= len(grid[r - 1]):
+            v = grid[r - 1][c - 1]
+            return "" if v is None else str(v)
+        return ""
+
+    ancoras_placa = []
+    for r_idx, row_vals in enumerate(grid, start=1):
+        for c_idx, v in enumerate(row_vals, start=1):
+            if v is None:
+                continue
+            val = str(v).strip().upper()
+            if val == "PLACA" or RE_PLACA_HDR.fullmatch(val):
+                ancoras_placa.append((r_idx, c_idx))
+
+    if not ancoras_placa:
+        return [{
+            "col_ini": 2,
+            "col_fim": 17,
+            "cols_map": {
+                "qntd": 2, "placa": 3, "estaca_ini": 4, "estaca_fim": 5,
+                "pista": 6, "faixa": 7, "espessura": 8, "estaca_ensaio": 10,
+            },
+            "col_data": 14,
+            "linha_data": 4,
+            "linha_cabecalho_fim": 10,
+            "linha_proj": 10,
+            "linha_inicio_dados": 13,
+            "capacidade": LINHAS_POR_QUADRO,
+        }]
+
+    ancoras_placa.sort()
+    quadros = []
+
+    for row_placa, col_placa in ancoras_placa:
+        col_ini = max(1, col_placa - 2)
+        col_fim = col_placa + 16
+        for r_other, c_other in ancoras_placa:
+            if abs(r_other - row_placa) <= 3 and c_other > col_placa:
+                col_fim = min(col_fim, c_other - 2)
+
+        cols_map = {}
+        for r_hdr in (row_placa, row_placa + 1):
+            if r_hdr > max_r:
+                continue
+            for c in range(col_ini, col_fim + 1):
+                txt = _valor_celula(r_hdr, c).strip().upper()
+                if not txt:
+                    continue
+                if "QNTD" in txt or "QTD" in txt or "ITEM" in txt:
+                    cols_map.setdefault("qntd", c)
+                elif "PLACA" in txt:
+                    cols_map.setdefault("placa", c)
+                elif "INICIAL" in txt or "INI" in txt:
+                    cols_map.setdefault("estaca_ini", c)
+                elif "FINAL" in txt or "FIM" in txt:
+                    cols_map.setdefault("estaca_fim", c)
+                elif "PISTA" in txt or "SENTIDO" in txt:
+                    cols_map.setdefault("pista", c)
+                elif "FAIXA" in txt or RE_CABINE_HDR.search(txt):
+                    cols_map.setdefault("faixa", c)
+                elif "ESPESSURA" in txt or txt.startswith("ESP"):
+                    cols_map.setdefault("espessura", c)
+                elif "ENSAIO" in txt or "EXTRA" in txt:
+                    cols_map.setdefault("estaca_ensaio", c)
+
+        cp = cols_map.get("placa", col_placa)
+        cols_map.setdefault("qntd", max(1, cp - 1))
+        cols_map.setdefault("placa", cp)
+        cols_map.setdefault("estaca_ini", cp + 1)
+        cols_map.setdefault("estaca_fim", cp + 2)
+        cols_map.setdefault("pista", cp + 3)
+        cols_map.setdefault("faixa", cp + 4)
+        cols_map.setdefault("espessura", cp + 5)
+        cols_map.setdefault("estaca_ensaio", cp + 7)
+
+        txt_sub = " ".join(_valor_celula(row_placa + 1, c).upper() for c in range(col_ini, col_fim + 1))
+        linha_inicio_dados = row_placa + 2 if ("INICIAL" in txt_sub or "FINAL" in txt_sub) else row_placa + 1
+
+        linha_proj = max(1, row_placa - 2)
+        for cand_p in range(max(1, row_placa - 6), row_placa):
+            txt_p = " ".join(_valor_celula(cand_p, c) for c in range(col_ini, col_fim + 1))
+            if RE_PROJ_COD.search(txt_p):
+                linha_proj = cand_p
+                break
+
+        linha_data = max(1, linha_proj - 6)
+        col_data = cp + 11
+        for cand_d in range(max(1, linha_proj - 8), linha_proj):
+            for c in range(col_ini, col_fim + 1):
+                if "DATA" in _valor_celula(cand_d, c).strip().upper():
+                    linha_data = cand_d
+                    if mapa_max_col is not None:
+                        c_busca = mapa_max_col.get((cand_d, c), c) + 1
+                    else:
+                        c_busca = c + 1
+                        for rng in ws.merged_cells.ranges:
+                            if rng.min_row <= cand_d <= rng.max_row and rng.min_col <= c <= rng.max_col:
+                                c_busca = rng.max_col + 1
+                                break
+                    if c_busca <= col_fim:
+                        col_data = c_busca
+                    break
+
+        quadros.append({
+            "col_ini": col_ini,
+            "col_fim": col_fim,
+            "cols_map": cols_map,
+            "col_data": col_data,
+            "linha_data": linha_data,
+            "linha_cabecalho_fim": max(1, row_placa - 1),
+            "linha_proj": linha_proj,
+            "linha_inicio_dados": linha_inicio_dados,
+            "capacidade": LINHAS_POR_QUADRO,
+        })
+
+    return quadros
+
+
+def salvar_planilha_final(
+    caminho_xlsx: str,
+    caminho_saida: str,
+    data_producao,
+    codigo_projeto,
+    espessura_global,
+    lin_planilha,
+    projeto_tipo="818",
+    ajustar_area_impressao_preenchida: bool = False,
+    equipe: str = "",
+):
+    wb = openpyxl.load_workbook(caminho_xlsx)
+    try:
+        nome_aba_ficha = next((nome for nome in wb.sheetnames if nome.startswith("Ficha de Ensaio Produção")), None)
+        if not nome_aba_ficha:
+            raise ValueError("Nenhuma aba 'Ficha de Ensaio Produção' foi encontrada na planilha modelo.")
+
+        ws = wb[nome_aba_ficha]
+        mapa_mescladas, mapa_max_col = _construir_mapas_mescladas(ws)
+        quadros = _detectar_quadros_na_aba(ws, mapa_max_col=mapa_max_col)
+        proj_alvo = RE_NON_DIGIT.sub("", str(codigo_projeto or projeto_tipo)) or "818"
+        equipe_limpa = normalizar_equipe(equipe)
+
+        capacidade_total_aba = len(quadros) * LINHAS_POR_QUADRO
+        if len(lin_planilha) > capacidade_total_aba:
+            raise ValueError(
+                f"A quantidade de linhas ({len(lin_planilha)}) excede a capacidade total "
+                f"dos {len(quadros)} quadro(s) na mesma aba ({capacidade_total_aba} linhas, "
+                f"{LINHAS_POR_QUADRO} por quadro).\n"
+                "Adicione mais quadros à direita na aba 'Ficha de Ensaio Produção' do modelo."
+            )
+
+        idx_item = 0
+        quadros_preenchidos = []
+        for quadro in quadros:
+            if idx_item >= len(lin_planilha):
+                break
+
+            quadros_preenchidos.append(quadro)
+            cmap = quadro["cols_map"]
+
+            if data_producao and quadro["linha_data"]:
+                _escrever_celula_segura(ws, quadro["linha_data"], quadro["col_data"], data_producao, mapa_mescladas=mapa_mescladas)
+
+            # Marca apenas X na caixa à DIREITA do nome do encarregado
+            if equipe_limpa:
+                _marcar_encarregado_no_bloco(
+                    ws,
+                    quadro,
+                    equipe_limpa,
+                    mapa_mescladas=mapa_mescladas,
+                    mapa_max_col=mapa_max_col,
+                )
+
+            _marcar_projeto_no_bloco(ws, quadro["linha_proj"], quadro["col_ini"], quadro["col_fim"], proj_alvo, mapa_mescladas=mapa_mescladas)
+
+            bloco = lin_planilha[idx_item : idx_item + LINHAS_POR_QUADRO]
+            idx_item += len(bloco)
+
+            for i, item in enumerate(bloco):
+                r = quadro["linha_inicio_dados"] + i
+                _escrever_celula_segura(ws, r, cmap["qntd"], item["qntd"], mapa_mescladas=mapa_mescladas)
+                _escrever_celula_segura(ws, r, cmap["placa"], item["placa"], mapa_mescladas=mapa_mescladas)
+                _escrever_celula_segura(ws, r, cmap["estaca_ini"], item["estaca_ini"], "@", mapa_mescladas)
+                _escrever_celula_segura(ws, r, cmap["estaca_fim"], item["estaca_fim"], "@", mapa_mescladas)
+                _escrever_celula_segura(ws, r, cmap["pista"], item["pista"], mapa_mescladas=mapa_mescladas)
+                _escrever_celula_segura(ws, r, cmap["faixa"], normalizar_faixa(item.get("faixa"), "1"), "@", mapa_mescladas)
+
+                esp_final = item["espessura"] if item["espessura"] is not None else espessura_global
+                if esp_final == '"':
+                    _escrever_celula_segura(ws, r, cmap["espessura"], '"', "@", mapa_mescladas)
+                elif esp_final is not None:
+                    _escrever_celula_segura(ws, r, cmap["espessura"], float(esp_final), "0.0", mapa_mescladas)
+
+                est_ensaio_val = item.get("estaca_ensaio") or ""
+                _escrever_celula_segura(ws, r, cmap["estaca_ensaio"], est_ensaio_val or None, "@", mapa_mescladas)
+
+        if ajustar_area_impressao_preenchida and quadros_preenchidos:
+            primeiro_q, ultimo_q = quadros_preenchidos[0], quadros_preenchidos[-1]
+            col_min, col_max = primeiro_q["col_ini"], ultimo_q["col_fim"]
+
+            for rng in ws.merged_cells.ranges:
+                if ultimo_q["col_ini"] <= rng.min_col <= ultimo_q["col_fim"] and rng.max_col > col_max:
+                    col_max = rng.max_col
+
+            row_max = ws.max_row or (ultimo_q["linha_inicio_dados"] + LINHAS_POR_QUADRO + 8)
+            ws.print_area = f"{get_column_letter(col_min)}1:{get_column_letter(col_max)}{row_max}"
+            ws.sheet_properties.pageSetUpPr.fitToPage = True
+            ws.page_setup.fitToWidth = len(quadros_preenchidos)
+            ws.page_setup.fitToHeight = 1
+
+        wb.save(caminho_saida)
+        return len(lin_planilha), nome_aba_ficha
+    finally:
+        wb.close()
+
+
+class ExcelPdfConverterSession:
+    """Gerencia uma única instância do Excel COM (ou fallback LibreOffice) para conversões em lote ou únicas."""
+
+    def __init__(self):
+        self.excel = None
+        self.com_inicializado = False
+        self.com_disponivel = False
+        self.erro_init = ""
+
+    def __enter__(self):
+        try:
+            import pythoncom
+            import win32com.client
+
+            pythoncom.CoInitialize()
+            self.com_inicializado = True
+            self.excel = win32com.client.DispatchEx("Excel.Application")
+            self.excel.Visible = False
+            self.excel.DisplayAlerts = False
+            self.com_disponivel = True
+        except Exception as e:
+            self.erro_init = f"{e}\n\n{traceback.format_exc()}"
+            self.com_disponivel = False
+        return self
+
+    def converter(self, caminho_xlsx: str, aba_nome: str, caminho_pdf: str):
+        erro_detalhe = self.erro_init
+        if self.com_disponivel and self.excel is not None:
+            wb = None
+            try:
+                wb = self.excel.Workbooks.Open(os.path.abspath(caminho_xlsx), ReadOnly=True)
+                ws = wb.Worksheets(aba_nome)
+                ws.ExportAsFixedFormat(0, os.path.abspath(caminho_pdf))
+                wb.Close(False)
+                return True, ""
+            except Exception as e:
+                erro_detalhe = f"{e}\n\n{traceback.format_exc()}"
+                if wb is not None:
+                    with suppress(Exception):
+                        wb.Close(False)
+
+        libreoffice_path = shutil.which("libreoffice") or shutil.which("soffice")
+        if libreoffice_path:
+            temp_out_dir = os.path.dirname(os.path.abspath(caminho_pdf))
+            try:
+                subprocess.run(
+                    [
+                        libreoffice_path,
+                        "--headless",
+                        "--convert-to",
+                        "pdf",
+                        "--outdir",
+                        temp_out_dir,
+                        os.path.abspath(caminho_xlsx),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                base_pdf = os.path.splitext(os.path.basename(caminho_xlsx))[0] + ".pdf"
+                gerado_pdf = os.path.join(temp_out_dir, base_pdf)
+                if os.path.exists(gerado_pdf):
+                    if os.path.abspath(gerado_pdf) != os.path.abspath(caminho_pdf):
+                        os.replace(gerado_pdf, caminho_pdf)
+                    return True, ""
+            except Exception as e_lo:
+                erro_detalhe += f"\n\nLibreOffice fallback falhou: {e_lo}"
+
+        return False, erro_detalhe
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.excel is not None:
+            with suppress(Exception):
+                self.excel.Quit()
+        if self.com_inicializado:
+            with suppress(Exception):
+                import pythoncom
+                pythoncom.CoUninitialize()
+# === FIM DA PARTE 2 ===
+# === INÍCIO DA PARTE 3 ===
+# ==============================================================================
+# INTERFACE: JANELA DE AJUDA / CRITÉRIOS (TEMA DARK)
+# ==============================================================================
+
+def abrir_janela_criterios(parent):
+    pop = tk.Toplevel(parent)
+    pop.title("Critérios de Amostragem — PROC–IBR–ROD 101/2020")
+    pop.geometry("620x520")
+    pop.configure(bg=TEMA["bg"])
+    pop.resizable(False, False)
+    pop.grab_set()
+
+    criar_cabecalho_modulo(
+        pop,
+        "Critérios de Cálculo e Alinhamento",
+        "Regras aplicadas automaticamente na geração das fichas",
+    )
+
+    rodape = tk.Frame(pop, bg=TEMA["bg_status"], pady=10, padx=16)
+    rodape.pack(side="bottom", fill="x")
+    criar_botao(
+        rodape,
+        "Entendi",
+        pop.destroy,
+        bg=TEMA["azul"],
+        fg="#FFFFFF",
+        padx=24,
+        pady=7,
+    ).pack(side="right")
+
+    card_ext, card = criar_card(pop, padx=18, pady=14)
+    card_ext.pack(fill="both", expand=True, padx=16, pady=(12, 12))
+
+    itens = (
+        ("818 GAP e 915 GAP+RAP", "Subtrechos exatos de 100 m respeitando quebras de continuidade de KM. Estaca de ensaio a 30 m do início do subtrecho."),
+        ("889 EGL+RAP e 804 EGL", "1 ensaio por placa (maior lançamento). Lançamentos de 10 cm sobrepostos são agrupados em pares no mesmo furo (espessura '\"')."),
+        ("866 BASE NEGRA", "Por caminhões únicos: 1 caminhão → 2 ensaios; 2 a 5 caminhões → 5 ensaios distribuídos; > 5 caminhões → 1 por caminhão. Nunca repete a mesma estaca de ensaio."),
+        ("Alinhamento Automático (866 × 889/804)", "Ativado apenas quando há ficha 866 carregada junto com 889 e/ou 804. Ensaios próximos na mesma pista/faixa e com trechos sobrepostos são alinhados para o mesmo furo."),
+        ("Marcação do Encarregado (X à Direita)", "O nome não é escrito na frente de 'EQUIPE'; o sistema localiza o nome do encarregado no cabeçalho da ficha modelo e marca X na caixa imediatamente à direita do nome."),
+        ("Nomenclatura de Faixa / Cabine", "Faixas numeradas → '1', '2'... (sem zero à esquerda) | Faixa de Segurança → 'FS' | Acostamento → 'ACOST.' | Cabines (ex: Cabine 3) → 'AVI 03' (ou 'AVI 00' se sem número)."),
+    )
+
+    for titulo, desc in itens:
+        bloco = tk.Frame(card, bg=TEMA["campo"], highlightbackground=TEMA["borda"], highlightthickness=1, padx=10, pady=7)
+        bloco.pack(fill="x", pady=(0, 7))
+        tk.Label(bloco, text=titulo, bg=TEMA["campo"], fg=TEMA["azul_fg"], font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x")
+        tk.Label(bloco, text=desc, bg=TEMA["campo"], fg=TEMA["texto_sec"], font=("Segoe UI", 8), wraplength=530, justify="left", anchor="w").pack(fill="x", pady=(2, 0))
+
+
+# ==============================================================================
+# INTERFACE: CONFERÊNCIA E EDIÇÃO DA FICHA (TEMA DARK)
+# ==============================================================================
+
+class JanelaConferencia(tk.Toplevel):
+    def __init__(self, parent, tarefa, callback_salvar, todas_tarefas=None):
+        super().__init__(parent)
+        self.title(f"Prévia da Ficha — {os.path.basename(tarefa['doc'])}")
+
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        larg = min(1160, max(940, sw - 80))
+        alt = min(700, max(520, sh - 90))
+        self.geometry(f"{larg}x{alt}")
+        self.minsize(900, 480)
+        self.configure(bg=TEMA["bg"])
+        self.grab_set()
+
+        self.tarefa = tarefa
+        self.todas_tarefas = todas_tarefas or []
+        self.callback_salvar = callback_salvar
+        self.linhas_planilha = [dict(l) for l in tarefa["linhas_planilha"]]
+        self._drag_idx = None
+        self._drag_moved = False
+        self._ultimo_nome_auto = gerar_nome_arquivo_saida(
+            tarefa["doc"],
+            tarefa.get("projeto_tipo", "818 GAP"),
+            tarefa.get("equipe", ""),
+        )
+
+        # 1. Cabeçalho fixo no topo
+        criar_cabecalho_modulo(
+            self,
+            f"PRÉVIA DA FICHA — {os.path.basename(tarefa['doc'])}",
+            "Revise os dados do cabeçalho e as estacas de ensaio antes de exportar",
+        )
+
+        # 2. Rodapé ancorado PRIMEIRO na base
+        sep_bot = tk.Frame(self, bg=TEMA["borda"], height=1)
+        sep_bot.pack(side="bottom", fill="x")
+
+        frame_bot = tk.Frame(self, bg=TEMA["bg_status"], padx=16, pady=10)
+        frame_bot.pack(side="bottom", fill="x")
+
+        tk.Label(
+            frame_bot,
+            text="Arraste para reordenar • Duplo clique ou Enter para editar • Delete para remover",
+            bg=TEMA["bg_status"],
+            fg=TEMA["texto_suave"],
+            font=("Segoe UI", 8),
+        ).pack(side="left")
+
+        criar_botao(
+            frame_bot,
+            "✓ Confirmar e Salvar Ficha",
+            self.confirmar_dados,
+            bg=TEMA["primaria"],
+            fg="#FFFFFF",
+            padx=20,
+            pady=8,
+            font_size=9,
+        ).pack(side="right", padx=(8, 0))
+
+        criar_botao(
+            frame_bot,
+            "Cancelar",
+            self.destroy,
+            bg=TEMA["cinza_btn"],
+            fg=TEMA["texto"],
+            padx=16,
+            pady=8,
+            font_size=9,
+        ).pack(side="right")
+
+        # 3. Card superior: Cabeçalho editável
+        card_top_ext, frame_top = criar_card(self, padx=16, pady=12)
+        card_top_ext.pack(side="top", fill="x", padx=16, pady=(12, 6))
+
+        for c in range(6):
+            frame_top.columnconfigure(c, weight=0)
+        frame_top.columnconfigure(5, weight=1)
+
+        tk.Label(frame_top, text="DATA (DD/MM/AAAA)", bg=TEMA["card"], fg=TEMA["texto_sec"], font=("Segoe UI", 7, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 10))
+        tk.Label(frame_top, text="PROJETO / CRITÉRIO", bg=TEMA["card"], fg=TEMA["texto_sec"], font=("Segoe UI", 7, "bold")).grid(row=0, column=1, sticky="w", padx=(0, 10))
+        tk.Label(frame_top, text="ENCARREGADO (MARCA X À DIREITA)", bg=TEMA["card"], fg=TEMA["texto_sec"], font=("Segoe UI", 7, "bold")).grid(row=0, column=2, sticky="w", padx=(0, 10))
+        tk.Label(frame_top, text="ESPESSURA PADRÃO (CM)", bg=TEMA["card"], fg=TEMA["texto_sec"], font=("Segoe UI", 7, "bold")).grid(row=0, column=3, columnspan=2, sticky="w", padx=(0, 10))
+        tk.Label(frame_top, text="NOME DO ARQUIVO FINAL (.XLSX)", bg=TEMA["card"], fg=TEMA["texto_sec"], font=("Segoe UI", 7, "bold")).grid(row=0, column=5, sticky="w")
+
+        self.entry_data = ttk.Entry(frame_top, width=13, style="CP.TEntry")
+        self.entry_data.insert(0, tarefa["data_producao"].strftime("%d/%m/%Y") if tarefa["data_producao"] else "")
+        self.entry_data.grid(row=1, column=0, sticky="w", padx=(0, 10), pady=(4, 0))
+
+        self.combo_proj_prev = ttk.Combobox(frame_top, values=PROJETOS_DISPONIVEIS, width=16, state="readonly", style="CP.TCombobox")
+        self.combo_proj_prev.set(tarefa.get("projeto_tipo", "818 GAP"))
+        self.combo_proj_prev.grid(row=1, column=1, sticky="w", padx=(0, 10), pady=(4, 0))
+        self.combo_proj_prev.bind("<<ComboboxSelected>>", self.mudar_projeto_previa)
+
+        self.entry_equipe = ttk.Entry(frame_top, width=22, style="CP.TEntry")
+        self.entry_equipe.insert(0, tarefa.get("equipe", ""))
+        self.entry_equipe.grid(row=1, column=2, sticky="w", padx=(0, 10), pady=(4, 0))
+        self.entry_equipe.bind("<KeyRelease>", self._sincronizar_nome_saida_auto)
+        self.entry_equipe.bind("<FocusOut>", self._sincronizar_nome_saida_auto)
+
+        self.entry_esp = ttk.Entry(frame_top, width=8, style="CP.TEntry")
+        esp_str = str(tarefa["espessura_global"]) if tarefa["espessura_global"] not in (None, '"') else ""
+        self.entry_esp.insert(0, esp_str)
+        self.entry_esp.grid(row=1, column=3, sticky="w", padx=(0, 6), pady=(4, 0))
+
+        criar_botao(
+            frame_top,
+            "Aplicar",
+            self.aplicar_espessura_todas,
+            bg=TEMA["cinza_btn"],
+            fg=TEMA["texto"],
+            padx=10,
+            pady=5,
+            font_size=8,
+        ).grid(row=1, column=4, sticky="w", padx=(0, 12), pady=(4, 0))
+
+        self.entry_saida = ttk.Entry(frame_top, style="CP.TEntry")
+        self.entry_saida.insert(0, tarefa["saida"])
+        self.entry_saida.grid(row=1, column=5, sticky="ew", pady=(4, 0))
+
+        # 4. Espaço dedicado para banner contextual
+        self.banner_slot = tk.Frame(self, bg=TEMA["bg"])
+        self.banner_slot.pack(side="top", fill="x", padx=16)
+
+        self.banner_frame = tk.Frame(
+            self.banner_slot,
+            bg=TEMA["verde_bg"],
+            highlightbackground=TEMA["verde_borda"],
+            highlightthickness=1,
+            padx=12,
+            pady=6,
+        )
+        self.lbl_banner = tk.Label(self.banner_frame, text="", bg=TEMA["verde_bg"], fg=TEMA["verde_fg"], font=("Segoe UI", 8, "bold"), anchor="w")
+        self.lbl_banner.pack(fill="x")
+
+        # 5. Card central expansível: Tabela + Barra de ferramentas
+        card_mid_ext, frame_mid = criar_card(self, padx=14, pady=10)
+        card_mid_ext.pack(side="top", fill="both", expand=True, padx=16, pady=(6, 10))
+
+        toolbar = tk.Frame(frame_mid, bg=TEMA["card"])
+        toolbar.pack(fill="x", pady=(0, 8))
+
+        criar_botao(toolbar, "↑ Subir", lambda: self.mover_linha(-1), bg=TEMA["cinza_btn"], padx=10, pady=5, font_size=8).pack(side="left", padx=(0, 4))
+        criar_botao(toolbar, "↓ Descer", lambda: self.mover_linha(1), bg=TEMA["cinza_btn"], padx=10, pady=5, font_size=8).pack(side="left", padx=(0, 10))
+        criar_botao(toolbar, "✎ Editar", self.editar_linha_selecionada, bg=TEMA["azul_bg"], fg=TEMA["azul_fg"], padx=12, pady=5, font_size=8).pack(side="left", padx=(0, 6))
+        criar_botao(toolbar, "+ Nova Linha", self.adicionar_nova_linha, bg=TEMA["verde_bg"], fg=TEMA["verde_fg"], padx=12, pady=5, font_size=8).pack(side="left", padx=(0, 6))
+        criar_botao(toolbar, "Excluir", self.remover_linha, bg=TEMA["vermelho_bg"], fg=TEMA["vermelho_fg"], padx=12, pady=5, font_size=8).pack(side="left", padx=(0, 6))
+
+        criar_botao(toolbar, "↺ Recalcular Padrão", self.recalcular_padrao, bg=TEMA["cinza_btn"], padx=10, pady=5, font_size=8).pack(side="right", padx=(6, 0))
+        criar_botao(toolbar, "Limpar Estacas de Ensaio", self.remover_todas_estacas_ensaio, bg=TEMA["ambar_bg"], fg=TEMA["ambar_fg"], padx=10, pady=5, font_size=8).pack(side="right")
+
+        tree_container = tk.Frame(frame_mid, bg=TEMA["campo"], highlightbackground=TEMA["borda"], highlightthickness=1)
+        tree_container.pack(fill="both", expand=True)
+
+        cols = ("qntd", "placa", "estaca_ini", "estaca_fim", "pista", "faixa", "espessura", "estaca_ensaio", "vinculo")
+        self.tree = ttk.Treeview(tree_container, columns=cols, show="headings", height=10, selectmode="browse", style="CP.Treeview")
+        self.tree.tag_configure("alinhado", background=TEMA["verde_bg"], foreground=TEMA["verde_fg"])
+        self.tree.tag_configure("manual", background=TEMA["azul_bg"], foreground=TEMA["azul_fg"])
+        self.tree.tag_configure("impar", background=TEMA["zebra"], foreground=TEMA["texto"])
+
+        cabecalhos = (
+            ("qntd", "#", 45),
+            ("placa", "Placa", 105),
+            ("estaca_ini", "Estaca Inicial", 110),
+            ("estaca_fim", "Estaca Final", 110),
+            ("pista", "Pista / Sentido", 110),
+            ("faixa", "Faixa / Cabine", 95),
+            ("espessura", "Esp. (cm)", 80),
+            ("estaca_ensaio", "Estaca Ensaio", 110),
+            ("vinculo", "Origem / Vínculo", 125),
+        )
+        for col_id, titulo, largura in cabecalhos:
+            self.tree.heading(col_id, text=titulo)
+            self.tree.column(col_id, width=largura, anchor="center")
+
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb = ttk.Scrollbar(tree_container, orient="vertical", command=self.tree.yview, style="CP.Vertical.TScrollbar")
+        sb.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=sb.set)
+
+        self.tree.bind("<Double-1>", self.editar_linha_dialog)
+        self.tree.bind("<Return>", lambda e: self.editar_linha_selecionada())
+        self.tree.bind("<Delete>", lambda e: self.remover_linha())
+        self.tree.bind("<ButtonPress-1>", self._iniciar_drag_linha)
+        self.tree.bind("<B1-Motion>", self._mover_drag_linha)
+        self.tree.bind("<ButtonRelease-1>", self._finalizar_drag_linha)
+
+        self.atualizar_tree()
+
+    def _sincronizar_nome_saida_auto(self, event=None):
+        """Atualiza automaticamente o nome do arquivo final ao editar Encarregado ou Projeto."""
+        atual = self.entry_saida.get().strip()
+        novo_auto = gerar_nome_arquivo_saida(
+            self.tarefa["doc"],
+            self.combo_proj_prev.get(),
+            self.entry_equipe.get().strip(),
+        )
+        if not atual or atual == self._ultimo_nome_auto:
+            self.entry_saida.delete(0, tk.END)
+            self.entry_saida.insert(0, novo_auto)
+        self._ultimo_nome_auto = novo_auto
+
+    def _eh_projeto_866_atual(self) -> bool:
+        return (RE_NON_DIGIT.sub("", self.combo_proj_prev.get()) or "") == "866"
+
+    def _estacas_usadas_metros(self, ignorar_idx=None) -> set:
+        usadas = set()
+        for i, item in enumerate(self.linhas_planilha):
+            if ignorar_idx is not None and i == ignorar_idx:
+                continue
+            txt = str(item.get("estaca_ensaio") or "").strip()
+            if txt:
+                with suppress(ValueError):
+                    usadas.add(parse_km_para_metros(txt))
+        return usadas
+
+    def _iniciar_drag_linha(self, event):
+        item_id = self.tree.identify_row(event.y)
+        if item_id:
+            self._drag_idx = self.tree.index(item_id)
+            self._drag_moved = False
+
+    def _mover_drag_linha(self, event):
+        if self._drag_idx is None:
+            return
+        item_alvo = self.tree.identify_row(event.y)
+        if not item_alvo:
+            return
+        idx_alvo = self.tree.index(item_alvo)
+        if idx_alvo != self._drag_idx and 0 <= idx_alvo < len(self.linhas_planilha):
+            self.linhas_planilha.insert(idx_alvo, self.linhas_planilha.pop(self._drag_idx))
+            children = self.tree.get_children()
+            self.tree.move(children[self._drag_idx], "", idx_alvo)
+            children_atual = self.tree.get_children()
+            for pos in range(min(self._drag_idx, idx_alvo), max(self._drag_idx, idx_alvo) + 1):
+                self.linhas_planilha[pos]["qntd"] = pos + 1
+                self.tree.set(children_atual[pos], "qntd", pos + 1)
+            self._drag_idx = idx_alvo
+            self._drag_moved = True
+
+    def _finalizar_drag_linha(self, event):
+        if self._drag_idx is not None:
+            idx_final = self._drag_idx
+            moveu = self._drag_moved
+            self._drag_idx = None
+            self._drag_moved = False
+            if moveu:
+                children = self.tree.get_children()
+                if 0 <= idx_final < len(children):
+                    self.tree.selection_set(children[idx_final])
+                    self.tree.see(children[idx_final])
+
+    def mover_linha(self, direcao: int):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("Aviso", "Selecione uma linha na tabela para mover.")
+            return
+        idx = self.tree.index(sel[0])
+        novo_idx = idx + direcao
+        if 0 <= novo_idx < len(self.linhas_planilha):
+            self.linhas_planilha[idx], self.linhas_planilha[novo_idx] = (
+                self.linhas_planilha[novo_idx],
+                self.linhas_planilha[idx],
+            )
+            self.tree.move(sel[0], "", novo_idx)
+            children = self.tree.get_children()
+            for pos in (idx, novo_idx):
+                self.linhas_planilha[pos]["qntd"] = pos + 1
+                self.tree.set(children[pos], "qntd", pos + 1)
+            self.tree.selection_set(children[novo_idx])
+            self.tree.see(children[novo_idx])
+
+    def _simular_linhas_com_alinhamento(self, novo_proj: str):
+        novas_linhas = gerar_subtrechos(self.tarefa["registros"], projeto_tipo=novo_proj)
+        if self.todas_tarefas:
+            sim_tarefas = []
+            sim_atual = None
+            for t in self.todas_tarefas:
+                if t is self.tarefa:
+                    sim_atual = {
+                        "projeto_tipo": novo_proj,
+                        "codigo_projeto": novo_proj,
+                        "linhas_planilha": novas_linhas,
+                    }
+                    sim_tarefas.append(sim_atual)
+                else:
+                    sim_tarefas.append({
+                        "projeto_tipo": t.get("projeto_tipo"),
+                        "codigo_projeto": t.get("codigo_projeto"),
+                        "linhas_planilha": [dict(l) for l in t["linhas_planilha"]],
+                    })
+            alinhar_ensaios_866_889_804(sim_tarefas)
+            if sim_atual is not None:
+                novas_linhas = sim_atual["linhas_planilha"]
+        return novas_linhas
+
+    def mudar_projeto_previa(self, event=None):
+        novo_proj = self.combo_proj_prev.get()
+        self.linhas_planilha = self._simular_linhas_com_alinhamento(novo_proj)
+        self._sincronizar_nome_saida_auto()
+        self.atualizar_tree()
+
+    def recalcular_padrao(self):
+        if not messagebox.askyesno(
+            "Recalcular Padrão",
+            "Deseja restaurar as linhas e estacas calculadas automaticamente para este projeto?\nAlterações manuais nesta ficha serão desfeitas.",
+        ):
+            return
+        self.mudar_projeto_previa()
+
+    def renumerar_qntd(self):
+        for i, item in enumerate(self.linhas_planilha, start=1):
+            item["qntd"] = i
+            item["faixa"] = normalizar_faixa(item.get("faixa"), "1")
+
+    def atualizar_tree(self, selecionar_idx=None):
+        self.renumerar_qntd()
+        self.tree.delete(*self.tree.get_children())
+        esp_padrao = normalizar_espessura(self.entry_esp.get())
+        qtd_alinhadas = 0
+
+        for idx, item in enumerate(self.linhas_planilha):
+            esp_val = item.get("espessura")
+            if esp_val == '"':
+                esp_txt = '"'
+            elif esp_val is None:
+                esp_txt = f"{esp_padrao:.1f}" if esp_padrao not in (None, '"') else "-"
+            else:
+                esp_txt = f"{esp_val:.1f}" if isinstance(esp_val, (int, float)) else str(esp_val)
+
+            if item.get("alinhado_com_866"):
+                tag = ("alinhado",)
+                vinculo_txt = "✓ Alinhado 866"
+                qtd_alinhadas += 1
+            elif item.get("trava_ensaio"):
+                tag = ("manual",)
+                vinculo_txt = "Manual"
+            else:
+                tag = ("impar",) if idx % 2 == 1 else ()
+                vinculo_txt = "Automático"
+
+            self.tree.insert(
+                "",
+                "end",
+                values=(
+                    item["qntd"],
+                    item["placa"],
+                    item["estaca_ini"],
+                    item["estaca_fim"],
+                    item["pista"],
+                    item["faixa"],
+                    esp_txt,
+                    item.get("estaca_ensaio", ""),
+                    vinculo_txt,
+                ),
+                tags=tag,
+            )
+
+        if qtd_alinhadas > 0:
+            texto_banner = f"✓ Alinhamento 866 × 889/804 ativo: {qtd_alinhadas} linha(s) alinhada(s) no mesmo furo (destacadas em verde)."
+            if self._eh_projeto_866_atual():
+                texto_banner += "  •  Estacas únicas garantidas na 866."
+            self.banner_frame.configure(bg=TEMA["verde_bg"], highlightbackground=TEMA["verde_borda"])
+            self.lbl_banner.configure(text=texto_banner, bg=TEMA["verde_bg"], fg=TEMA["verde_fg"])
+            self.banner_frame.pack(fill="x", pady=(0, 2))
+        elif self._eh_projeto_866_atual():
+            self.banner_frame.configure(bg=TEMA["azul_bg"], highlightbackground=TEMA["azul"])
+            self.lbl_banner.configure(
+                text="ℹ Projeto 866 BASE NEGRA: todas as estacas de ensaio desta ficha são únicas (sem repetição).",
+                bg=TEMA["azul_bg"],
+                fg=TEMA["azul_fg"],
+            )
+            self.banner_frame.pack(fill="x", pady=(0, 2))
+        else:
+            self.banner_frame.pack_forget()
+
+        if selecionar_idx is not None:
+            children = self.tree.get_children()
+            if 0 <= selecionar_idx < len(children):
+                self.tree.selection_set(children[selecionar_idx])
+                self.tree.see(children[selecionar_idx])
+
+    def aplicar_espessura_todas(self):
+        val = normalizar_espessura(self.entry_esp.get())
+        if val is None:
+            messagebox.showwarning("Aviso", "Digite uma espessura válida no campo 'Espessura Padrão (cm)'.")
+            return
+        for item in self.linhas_planilha:
+            if item.get("espessura") != '"':
+                item["espessura"] = val
+        self.atualizar_tree()
+
+    def remover_todas_estacas_ensaio(self):
+        if not self.linhas_planilha:
+            return
+        if not messagebox.askyesno("Confirmar", "Deseja limpar todas as Estacas de Ensaio desta ficha?"):
+            return
+        for item in self.linhas_planilha:
+            item["estaca_ensaio"] = ""
+            item["estaca_ensaio_orig"] = ""
+            item["trava_ensaio"] = True
+            item["alinhado_com_866"] = False
+        self.atualizar_tree()
+
+    def editar_linha_dialog(self, event):
+        item_id = self.tree.identify_row(event.y)
+        if item_id:
+            self.abrir_editor_linha(self.tree.index(item_id))
+
+    def editar_linha_selecionada(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("Aviso", "Selecione uma linha na tabela para editar.")
+            return
+        self.abrir_editor_linha(self.tree.index(sel[0]))
+
+    def adicionar_nova_linha(self):
+        base = (
+            self.linhas_planilha[-1]
+            if self.linhas_planilha
+            else {
+                "qntd": 1,
+                "placa": "AAA-0000",
+                "estaca_ini": "0+000",
+                "estaca_fim": "0+100",
+                "pista": "LESTE",
+                "faixa": "1",
+                "espessura": normalizar_espessura(self.entry_esp.get()),
+                "estaca_ensaio": "0+030",
+            }
+        )
+        try:
+            ini_m = parse_km_para_metros(base["estaca_fim"])
+            fim_m = ini_m + 100
+            if self._eh_projeto_866_atual():
+                ens_m = _escolher_estaca_unica_866(ini_m + 50, ini_m, fim_m, self._estacas_usadas_metros())
+            else:
+                ens_m = ini_m + 30
+            nova_ini, nova_fim, nova_ens = formatar_km(ini_m), formatar_km(fim_m), formatar_km(ens_m)
+        except Exception:
+            nova_ini, nova_fim, nova_ens = base["estaca_fim"], base["estaca_fim"], ""
+
+        self.linhas_planilha.append({
+            "qntd": len(self.linhas_planilha) + 1,
+            "placa": base["placa"],
+            "estaca_ini": nova_ini,
+            "estaca_fim": nova_fim,
+            "pista": base["pista"],
+            "faixa": normalizar_faixa(base.get("faixa"), "1"),
+            "espessura": base.get("espessura"),
+            "estaca_ensaio": nova_ens,
+            "estaca_ensaio_orig": nova_ens,
+            "trava_ensaio": False,
+            "alinhado_com_866": False,
+        })
+        novo_idx = len(self.linhas_planilha) - 1
+        self.atualizar_tree(selecionar_idx=novo_idx)
+        self.abrir_editor_linha(novo_idx)
+
+    def remover_linha(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("Aviso", "Selecione uma linha para remover.")
+            return
+        if len(self.linhas_planilha) <= 1:
+            messagebox.showwarning("Aviso", "A planilha precisa ter pelo menos 1 linha.")
+            return
+        idx = self.tree.index(sel[0])
+        del self.linhas_planilha[idx]
+        self.atualizar_tree(selecionar_idx=min(idx, len(self.linhas_planilha) - 1))
+
+    def abrir_editor_linha(self, idx: int):
+        item = self.linhas_planilha[idx]
+        pop = tk.Toplevel(self)
+        pop.title(f"Editar Linha #{item['qntd']}")
+        pop.geometry("440x390")
+        pop.configure(bg=TEMA["bg"])
+        pop.resizable(False, False)
+        pop.grab_set()
+
+        card_ext, form = criar_card(pop, padx=16, pady=14)
+        card_ext.pack(fill="both", expand=True, padx=14, pady=14)
+        form.columnconfigure(1, weight=1)
+
+        esp_val_init = item.get("espessura")
+        esp_str_init = '"' if esp_val_init == '"' else (str(esp_val_init) if esp_val_init is not None else "")
+
+        campos = (
+            ("Placa:", item["placa"]),
+            ("Estaca Inicial (ex: 214+565):", item["estaca_ini"]),
+            ("Estaca Final (ex: 214+465):", item["estaca_fim"]),
+            ("Pista / Sentido:", item["pista"]),
+            ("Faixa/Cabine (1, 2, FS, ACOST., AVI 01):", normalizar_faixa(item.get("faixa"), "1")),
+            ("Espessura (cm ou \"\"):", esp_str_init),
+            ("Estaca Ensaio (ex: 214+535):", item.get("estaca_ensaio", "")),
+        )
+
+        entries = []
+        for row_i, (label_txt, val_init) in enumerate(campos):
+            tk.Label(form, text=label_txt, bg=TEMA["card"], fg=TEMA["texto_sec"], font=("Segoe UI", 8, "bold")).grid(row=row_i, column=0, sticky="w", pady=6)
+            ent = ttk.Entry(form, width=18, style="CP.TEntry")
+            ent.insert(0, val_init)
+            ent.grid(row=row_i, column=1, sticky="ew", padx=(10, 0), pady=6)
+            entries.append(ent)
+
+        def salvar_edicao():
+            try:
+                est_ens_txt = entries[6].get().strip()
+                esp_txt_input = entries[5].get().strip()
+                novo_est_ens = ""
+                if est_ens_txt:
+                    ens_m = parse_km_para_metros(est_ens_txt)
+                    if self._eh_projeto_866_atual() and ens_m in self._estacas_usadas_metros(ignorar_idx=idx):
+                        messagebox.showwarning(
+                            "Estaca Duplicada (866)",
+                            f"A estaca de ensaio {formatar_km(ens_m)} já está em uso em outra linha desta ficha 866.\n"
+                            "Os ensaios do projeto 866 não podem se repetir na mesma estaca.",
+                            parent=pop,
+                        )
+                        return
+                    novo_est_ens = formatar_km(ens_m)
+
+                alterou_ensaio = novo_est_ens != (item.get("estaca_ensaio") or "")
+
+                self.linhas_planilha[idx] = {
+                    "qntd": item["qntd"],
+                    "placa": corrigir_placa(entries[0].get()),
+                    "estaca_ini": formatar_km(parse_km_para_metros(entries[1].get().strip())),
+                    "estaca_fim": formatar_km(parse_km_para_metros(entries[2].get().strip())),
+                    "pista": entries[3].get().strip().upper() or "LESTE",
+                    "faixa": normalizar_faixa(entries[4].get(), "1"),
+                    "espessura": '"' if esp_txt_input == '"' else normalizar_espessura(esp_txt_input),
+                    "estaca_ensaio": novo_est_ens,
+                    "estaca_ensaio_orig": novo_est_ens if alterou_ensaio else item.get("estaca_ensaio_orig", novo_est_ens),
+                    "trava_ensaio": True if alterou_ensaio else bool(item.get("trava_ensaio")),
+                    "alinhado_com_866": False if alterou_ensaio else bool(item.get("alinhado_com_866")),
+                }
+                self.atualizar_tree(selecionar_idx=idx)
+                pop.destroy()
+            except Exception as e:
+                messagebox.showerror("Erro de Formato", f"Verifique os valores digitados.\nDetalhe: {e}", parent=pop)
+
+        botoes_pop = tk.Frame(form, bg=TEMA["card"])
+        botoes_pop.grid(row=len(campos), column=0, columnspan=2, pady=(14, 0), sticky="e")
+        criar_botao(botoes_pop, "Cancelar", pop.destroy, bg=TEMA["cinza_btn"], padx=14, pady=6).pack(side="left", padx=(0, 6))
+        criar_botao(botoes_pop, "Aplicar Alteração", salvar_edicao, bg=TEMA["primaria"], fg="#FFFFFF", padx=16, pady=6).pack(side="left")
+        pop.bind("<Return>", lambda e: salvar_edicao())
+
+    def confirmar_dados(self):
+        txt_data = self.entry_data.get().strip()
+        data_n = None
+        if txt_data:
+            try:
+                data_n = datetime.datetime.strptime(txt_data, "%d/%m/%Y")
+            except ValueError:
+                messagebox.showerror("Erro", "Data no formato inválido (use DD/MM/AAAA).")
+                return
+
+        if self._eh_projeto_866_atual():
+            vistos = set()
+            for item in self.linhas_planilha:
+                est_txt = str(item.get("estaca_ensaio") or "").strip()
+                if not est_txt:
+                    continue
+                if est_txt in vistos:
+                    messagebox.showwarning(
+                        "Estacas Repetidas (866)",
+                        f"A estaca de ensaio {est_txt} aparece mais de uma vez nesta ficha 866.\n"
+                        "Ajuste antes de confirmar.",
+                    )
+                    return
+                vistos.add(est_txt)
+
+        equipe_n = RE_ESPACOS_MULTIPLOS.sub(" ", self.entry_equipe.get().strip()).upper()
+
+        saida_bruta = self.entry_saida.get().strip()
+        if not saida_bruta:
+            saida_n = gerar_nome_arquivo_saida(self.tarefa["doc"], self.combo_proj_prev.get(), equipe_n)
+        else:
+            stem = saida_bruta[:-5] if saida_bruta.lower().endswith(".xlsx") else saida_bruta
+            stem_limpo = sanitizar_nome_arquivo(stem) or "FICHA"
+            saida_n = f"{stem_limpo}.xlsx"
+
+        esp_padrao = normalizar_espessura(self.entry_esp.get())
+        for item in self.linhas_planilha:
+            item["faixa"] = normalizar_faixa(item.get("faixa"), "1")
+            if item.get("espessura") is None and esp_padrao not in (None, '"'):
+                item["espessura"] = esp_padrao
+
+        self.tarefa.update({
+            "data_producao": data_n,
+            "projeto_tipo": self.combo_proj_prev.get(),
+            "codigo_projeto": self.combo_proj_prev.get(),
+            "equipe": equipe_n,
+            "espessura_global": esp_padrao if esp_padrao != '"' else None,
+            "saida": saida_n,
+            "linhas_planilha": self.linhas_planilha,
+            "conferido": True,
+        })
+
+        self.callback_salvar()
+        self.destroy()
+
+
+# ==============================================================================
+# DESENHO DE ÍCONES DE DOCUMENTO PARA OS QUADRADOS DE ARQUIVOS
+# ==============================================================================
+
+def _criar_canvas_icone_documento(parent, tipo: str, cor_selo: str = "#15803D", texto_extra: str = ""):
+    """Desenha um ícone vetorial do documento (folha dobrada + selo Excel/PDF/Word
+    ou anel circular para 'PROCURAR')."""
+    cv = tk.Canvas(
+        parent,
+        width=46,
+        height=42,
+        bg=TEMA["campo"],
+        highlightthickness=0,
+        bd=0,
+        cursor="hand2",
+    )
+
+    tipo_u = str(tipo or "").upper()
+
+    if tipo_u == "PROCURAR":
+        cv.create_oval(9, 6, 37, 34, outline=TEMA["borda_forte"], width=3)
+        cv.create_arc(9, 6, 37, 34, start=100, extent=220, style="arc", outline=TEMA["primaria"], width=3)
+        cv.create_arc(9, 6, 37, 34, start=340, extent=100, style="arc", outline=TEMA["azul_claro"], width=3)
+        cv.create_text(23, 20, text="+", fill=TEMA["texto"], font=("Segoe UI", 14, "bold"))
+        return cv
+
+    # Corpo da folha de papel com canto superior direito dobrado
+    cv.create_polygon(
+        11, 3,
+        29, 3,
+        37, 11,
+        37, 39,
+        11, 39,
+        fill="#F8FAFC",
+        outline="#CBD5E1",
+        width=1,
+    )
+    cv.create_polygon(
+        29, 3,
+        29, 11,
+        37, 11,
+        fill="#CBD5E1",
+        outline="#94A3B8",
+        width=1,
+    )
+
+    if tipo_u in ("MODELO", "XLSX", "XLS"):
+        for y_ln in (15, 20, 25, 30, 34):
+            cv.create_line(24, y_ln, 34, y_ln, fill="#CBD5E1", width=1)
+        cv.create_line(29, 14, 29, 35, fill="#CBD5E1", width=1)
+        cv.create_rectangle(5, 13, 24, 31, fill=cor_selo, outline="")
+        cv.create_text(14, 22, text="X", fill="#FFFFFF", font=("Segoe UI", 10, "bold"))
+    elif tipo_u == "PDF":
+        cv.create_line(15, 12, 26, 12, fill="#CBD5E1", width=1)
+        cv.create_line(15, 16, 33, 16, fill="#CBD5E1", width=1)
+        cv.create_rectangle(6, 20, 39, 34, fill="#DC2626", outline="")
+        cv.create_text(23, 27, text="PDF", fill="#FFFFFF", font=("Segoe UI", 8, "bold"))
+    elif tipo_u in ("DOCX", "DOC"):
+        for y_ln in (15, 20, 25, 30, 34):
+            cv.create_line(25, y_ln, 34, y_ln, fill="#CBD5E1", width=1)
+        cv.create_rectangle(5, 13, 24, 31, fill="#2563EB", outline="")
+        cv.create_text(14, 22, text="W", fill="#FFFFFF", font=("Segoe UI", 9, "bold"))
+    elif tipo_u == "MAIS":
+        cv.create_line(15, 12, 26, 12, fill="#CBD5E1", width=1)
+        cv.create_rectangle(6, 18, 39, 33, fill=TEMA["card_alt"], outline=TEMA["azul_claro"], width=1)
+        cv.create_text(23, 25, text=texto_extra or "+1", fill=TEMA["azul_fg"], font=("Segoe UI", 9, "bold"))
+    else:
+        for y_ln in (14, 19, 24, 29, 34):
+            cv.create_line(15, y_ln, 33, y_ln, fill="#94A3B8", width=1)
+
+    return cv
+
+
+# ==============================================================================
+# INTERFACE PRINCIPAL: EXTRAÇÃO DE CP — DARK DASHBOARD (SEM BARRA LATERAL)
+# ==============================================================================
+
+class ExtracaoCPApp:
+    def __init__(self, root, voltar_menu_callback=None):
+        self.root = root
+        self.voltar_menu_callback = voltar_menu_callback
+        self.root.title("Extração de CP — Central de Ferramentas (PROC–IBR–ROD 101/2020)")
+
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        larg = min(1240, max(1000, sw - 70))
+        alt = min(760, max(600, sh - 80))
+        self.root.geometry(f"{larg}x{alt}")
+        self.root.minsize(960, 560)
+        self.root.configure(bg=TEMA["bg"])
+
+        self.caminho_modelo = ""
+        self.nome_modelo_exib = ""
+        self.ultima_pasta_saida = ""
+        self.tarefas = []
+        self.total_pares_alinhados = 0
+
+        configurar_estilos_cp(self.root)
+
+        # 1. Barra de status inferior (ancorada primeiro na base)
+        self._construir_barra_status(self.root)
+
+        # 2. Barra de ações de exportação (acima da barra de status)
+        self._construir_barra_acoes_rodape(self.root)
+
+        # 3. Cabeçalho superior (sem barra lateral)
+        self._construir_topbar(self.root)
+
+        # 4. Conteúdo principal ocupando 100% da largura
+        conteudo = tk.Frame(self.root, bg=TEMA["bg"], padx=16, pady=12)
+        conteudo.pack(side="top", fill="both", expand=True)
+
+        # 4A. Linha superior em 2 colunas: ARQUIVOS DO PROCESSO | DADOS E CONFIGURAÇÕES
+        topo = tk.Frame(conteudo, bg=TEMA["bg"])
+        topo.pack(side="top", fill="x", pady=(0, 12))
+        topo.columnconfigure(0, weight=14, uniform="topo_cols")
+        topo.columnconfigure(1, weight=10, uniform="topo_cols")
+
+        self._construir_painel_arquivos(topo)
+        self._construir_painel_configuracoes(topo)
+
+        # 4B. Painel principal de fichas carregadas (expansível)
+        self._construir_painel_fichas(conteudo)
+
+        # Recarrega modelo salvo automaticamente e atualiza a UI
+        self._carregar_modelo_salvo()
+        self.atualizar_tabela()
+
+    # ------------------------------------------------------------------
+    # CONSTRUÇÃO DOS BLOCOS VISUAIS (DARK DASHBOARD FULL-WIDTH)
+    # ------------------------------------------------------------------
+
+    def _construir_topbar(self, parent):
+        wrapper = tk.Frame(parent, bg=TEMA["borda"])
+        wrapper.pack(side="top", fill="x")
+
+        bar = tk.Frame(wrapper, bg=TEMA["header"], height=56, padx=16)
+        bar.pack(fill="x", pady=(0, 1))
+        bar.pack_propagate(False)
+
+        if self.voltar_menu_callback:
+            criar_botao(
+                bar,
+                "← Menu Principal",
+                self.voltar_menu_callback,
+                bg=TEMA["header_btn"],
+                fg=TEMA["texto"],
+                padx=12,
+                pady=6,
+                font_size=8,
+                borda=TEMA["borda_forte"],
+            ).pack(side="left", padx=(0, 12), pady=12)
+
+        esq = tk.Frame(bar, bg=TEMA["header"])
+        esq.pack(side="left", pady=8)
+        tk.Label(
+            esq,
+            text="Extração de CP — Central de Ferramentas",
+            bg=TEMA["header"],
+            fg=TEMA["texto"],
+            font=("Segoe UI", 12, "bold"),
+            anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            esq,
+            text="Norma PROC–IBR–ROD 101/2020 • Cálculo de estacas, alinhamento 866 × 889/804 e marcação automática",
+            bg=TEMA["header"],
+            fg=TEMA["texto_sec"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).pack(anchor="w")
+
+        dir_box = tk.Frame(bar, bg=TEMA["header"])
+        dir_box.pack(side="right", pady=12)
+
+        criar_botao(
+            dir_box,
+            "↑ Carregar Documentos",
+            self.adicionar_documentos,
+            bg=TEMA["header_btn"],
+            fg=TEMA["texto"],
+            padx=11,
+            pady=6,
+            font_size=8,
+            borda=TEMA["borda_forte"],
+        ).pack(side="left", padx=(0, 6))
+
+        criar_botao(
+            dir_box,
+            "⚙ Trocar Modelo",
+            self.selecionar_modelo,
+            bg=TEMA["header_btn"],
+            fg=TEMA["texto"],
+            padx=11,
+            pady=6,
+            font_size=8,
+            borda=TEMA["borda_forte"],
+        ).pack(side="left", padx=(0, 6))
+
+        criar_botao(
+            dir_box,
+            "📁 Pasta de Saída",
+            self.abrir_ultima_pasta_saida,
+            bg=TEMA["header_btn"],
+            fg=TEMA["texto"],
+            padx=11,
+            pady=6,
+            font_size=8,
+            borda=TEMA["borda_forte"],
+        ).pack(side="left", padx=(0, 6))
+
+        criar_botao(
+            dir_box,
+            "? Critérios",
+            lambda: abrir_janela_criterios(self.root),
+            bg=TEMA["header_btn"],
+            fg=TEMA["texto"],
+            padx=11,
+            pady=6,
+            font_size=8,
+            borda=TEMA["borda_forte"],
+        ).pack(side="left")
+
+    def _construir_painel_arquivos(self, parent):
+        box = tk.Frame(parent, bg=TEMA["bg"])
+        box.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+
+        hdr = tk.Frame(box, bg=TEMA["bg"])
+        hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            hdr,
+            text="ARQUIVOS DO PROCESSO",
+            bg=TEMA["bg"],
+            fg=TEMA["texto_sec"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+        self.lbl_contagem_arquivos = tk.Label(
+            hdr,
+            text="0 ficha(s) carregada(s)",
+            bg=TEMA["bg"],
+            fg=TEMA["texto_suave"],
+            font=("Segoe UI", 8),
+        )
+        self.lbl_contagem_arquivos.pack(side="right")
+
+        card_ext, card = criar_card(box, padx=12, pady=10)
+        card_ext.pack(fill="both", expand=True)
+
+        self.tiles_frame = tk.Frame(card, bg=TEMA["card"])
+        self.tiles_frame.pack(fill="x", pady=(0, 8))
+
+        self.resumo_arqs_bar = tk.Frame(
+            card,
+            bg=TEMA["campo"],
+            highlightbackground=TEMA["borda"],
+            highlightthickness=1,
+            padx=10,
+            pady=5,
+        )
+        self.resumo_arqs_bar.pack(fill="x")
+        self.lbl_resumo_arqs = tk.Label(
+            self.resumo_arqs_bar,
+            text="Selecione a planilha modelo e adicione suas fichas (.xlsx, .docx ou .pdf).",
+            bg=TEMA["campo"],
+            fg=TEMA["texto_sec"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.lbl_resumo_arqs.pack(fill="x")
+
+    def _criar_tile_quadrado(
+        self,
+        parent,
+        tipo_icone: str,
+        cor_selo: str,
+        titulo: str,
+        subtitulo: str,
+        status_txt: str,
+        status_fg: str,
+        comando,
+        duplo_clique=None,
+        destaque_borda=None,
+        texto_extra_icone: str = "",
+        ao_remover=None,
+    ):
+        """Cria um bloco quadrado 1:1 (98×98) com cantos retos, ícone vetorial do documento
+        e botão '✕' opcional no canto superior direito para remover direto pelo bloco."""
+        borda_cor = destaque_borda or TEMA["borda"]
+        tile = tk.Frame(
+            parent,
+            bg=TEMA["campo"],
+            highlightbackground=borda_cor,
+            highlightthickness=1,
+            width=98,
+            height=98,
+            cursor="hand2",
+        )
+        tile.pack(side="left", padx=(0, 8))
+        tile.pack_propagate(False)
+
+        inner = tk.Frame(tile, bg=TEMA["campo"], padx=5, pady=5)
+        inner.pack(fill="both", expand=True)
+
+        icone = _criar_canvas_icone_documento(
+            inner,
+            tipo_icone,
+            cor_selo=cor_selo,
+            texto_extra=texto_extra_icone,
+        )
+        icone.pack(pady=(0, 2))
+
+        lbl_t = tk.Label(
+            inner,
+            text=titulo,
+            bg=TEMA["campo"],
+            fg=TEMA["texto"],
+            font=("Segoe UI", 7, "bold"),
+            anchor="center",
+        )
+        lbl_t.pack(fill="x")
+
+        lbl_s = tk.Label(
+            inner,
+            text=subtitulo,
+            bg=TEMA["campo"],
+            fg=TEMA["texto_suave"],
+            font=("Segoe UI", 7),
+            anchor="center",
+        )
+        lbl_s.pack(fill="x")
+
+        lbl_st = tk.Label(
+            inner,
+            text=status_txt,
+            bg=TEMA["campo"],
+            fg=status_fg,
+            font=("Segoe UI", 7, "bold"),
+            anchor="center",
+        )
+        lbl_st.pack(side="bottom", fill="x")
+
+        widgets = (tile, inner, icone, lbl_t, lbl_s, lbl_st)
+        for w in widgets:
+            if comando is not None:
+                w.bind("<Button-1>", lambda e, fn=comando: fn())
+            if duplo_clique is not None:
+                w.bind("<Double-1>", lambda e, fn=duplo_clique: fn())
+
+        if ao_remover is not None:
+            btn_x = tk.Button(
+                tile,
+                text="✕",
+                command=ao_remover,
+                bg=TEMA["campo"],
+                fg=TEMA["texto_suave"],
+                activebackground=TEMA["vermelho"],
+                activeforeground="#FFFFFF",
+                font=("Segoe UI", 7, "bold"),
+                relief="flat",
+                bd=0,
+                padx=4,
+                pady=0,
+                cursor="hand2",
+            )
+            btn_x.place(relx=1.0, x=-2, y=2, anchor="ne")
+            btn_x.lift()
+            btn_x.bind("<Enter>", lambda e, b=btn_x: b.config(bg=TEMA["vermelho_bg"], fg=TEMA["vermelho_fg"]))
+            btn_x.bind("<Leave>", lambda e, b=btn_x: b.config(bg=TEMA["campo"], fg=TEMA["texto_suave"]))
+
+        return tile
+
+    def _remover_ficha_por_indice(self, idx: int):
+        """Remove uma ficha diretamente pelo botão '✕' do seu quadrado e atualiza tabela e alinhamentos."""
+        if 0 <= idx < len(self.tarefas):
+            del self.tarefas[idx]
+            self.recalcular_alinhamentos()
+
+    def _renderizar_tiles_arquivos(self):
+        for child in self.tiles_frame.winfo_children():
+            child.destroy()
+
+        # 1. Tile fixo da Planilha Modelo (ícone Excel verde)
+        if self.caminho_modelo:
+            nome_m = self.nome_modelo_exib or os.path.basename(self.caminho_modelo)
+            curto_m = nome_m if len(nome_m) <= 13 else nome_m[:11] + "…"
+            self._criar_tile_quadrado(
+                self.tiles_frame,
+                "MODELO",
+                TEMA["primaria"],
+                curto_m,
+                "Modelo Ficha",
+                "✓ Salvo",
+                TEMA["verde_fg"],
+                self.selecionar_modelo,
+                destaque_borda=TEMA["verde_borda"],
+            )
+        else:
+            self._criar_tile_quadrado(
+                self.tiles_frame,
+                "MODELO",
+                "#D97706",
+                "Selecionar",
+                "Modelo .xlsx",
+                "● Pendente",
+                TEMA["ambar_fg"],
+                self.selecionar_modelo,
+                destaque_borda=TEMA["ambar_fg"],
+            )
+
+        # 2. Tiles das fichas carregadas (com ícone do documento e botão '✕' para remover)
+        total_t = len(self.tarefas)
+        qtd_exibir = total_t if total_t <= 4 else 3
+
+        for idx, t in enumerate(self.tarefas[:qtd_exibir]):
+            nome_arq = os.path.basename(t["doc"])
+            ext = os.path.splitext(nome_arq)[1].upper().lstrip(".") or "DOC"
+            curto = nome_arq if len(nome_arq) <= 13 else nome_arq[:11] + "…"
+            cor_ext = {
+                "XLSX": "#15803D",
+                "XLS": "#15803D",
+                "PDF": "#DC2626",
+                "DOCX": "#2563EB",
+            }.get(ext, "#475569")
+
+            proj_curto = (t.get("projeto_tipo") or "").split()[0] or "CP"
+            st_txt = "✓ Conferido" if t.get("conferido") else "● Revisar"
+            st_fg = TEMA["verde_fg"] if t.get("conferido") else TEMA["ambar_fg"]
+
+            self._criar_tile_quadrado(
+                self.tiles_frame,
+                ext,
+                cor_ext,
+                curto,
+                f"Proj. {proj_curto}",
+                st_txt,
+                st_fg,
+                comando=lambda i=idx: self._selecionar_ficha_por_indice(i),
+                duplo_clique=lambda i=idx: self._abrir_conferencia_indice(i),
+                ao_remover=lambda i=idx: self._remover_ficha_por_indice(i),
+            )
+
+        if total_t > 4:
+            extras = total_t - qtd_exibir
+            self._criar_tile_quadrado(
+                self.tiles_frame,
+                "MAIS",
+                TEMA["card_alt"],
+                "Mais fichas",
+                "Ver na tabela",
+                f"{total_t} total",
+                TEMA["azul_fg"],
+                comando=lambda: self.tree.focus_set(),
+                texto_extra_icone=f"+{extras}",
+            )
+
+        # 3. Tile quadrado "Procurar" (anel circular com '+')
+        self._criar_tile_quadrado(
+            self.tiles_frame,
+            "PROCURAR",
+            TEMA["azul"],
+            "Procurar",
+            "Adicionar",
+            "XLSX/DOCX/PDF",
+            TEMA["azul_fg"],
+            self.adicionar_documentos,
+            destaque_borda=TEMA["azul"],
+        )
+
+        # Atualiza barra resumo inferior
+        self.lbl_contagem_arquivos.config(text=f"{total_t} ficha(s) carregada(s)")
+        if self.tarefas:
+            nomes_juntos = "  •  ".join(os.path.basename(t["doc"]) for t in self.tarefas[:5])
+            if total_t > 5:
+                nomes_juntos += f"  (+{total_t - 5})"
+            self.lbl_resumo_arqs.config(text=nomes_juntos, fg=TEMA["verde_fg"])
+        else:
+            msg_vazio = (
+                f"Modelo pronto: {self.nome_modelo_exib}  •  Clique em 'Procurar' para carregar fichas."
+                if self.caminho_modelo
+                else "Selecione a planilha modelo (.xlsx) uma única vez — ela ficará salva automaticamente."
+            )
+            self.lbl_resumo_arqs.config(text=msg_vazio, fg=TEMA["texto_sec"])
+
+    def _construir_painel_configuracoes(self, parent):
+        box = tk.Frame(parent, bg=TEMA["bg"])
+        box.grid(row=0, column=1, sticky="nsew")
+
+        hdr = tk.Frame(box, bg=TEMA["bg"])
+        hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            hdr,
+            text="DADOS E CONFIGURAÇÕES",
+            bg=TEMA["bg"],
+            fg=TEMA["texto_sec"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+
+        card_ext, card = criar_card(box, padx=12, pady=10)
+        card_ext.pack(fill="both", expand=True)
+        card.columnconfigure(0, weight=1)
+        card.columnconfigure(1, weight=1)
+
+        # Bloco 1: Projeto Padrão
+        b1 = tk.Frame(card, bg=TEMA["campo"], highlightbackground=TEMA["borda"], highlightthickness=1, padx=10, pady=7)
+        b1.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 8))
+
+        tk.Label(b1, text="PROJETO PADRÃO", bg=TEMA["campo"], fg=TEMA["texto_suave"], font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x")
+        self.combo_projeto_global = ttk.Combobox(b1, values=PROJETOS_DISPONIVEIS, width=16, state="readonly", style="CP.TCombobox")
+        self.combo_projeto_global.set("818 GAP")
+        self.combo_projeto_global.pack(fill="x", pady=(4, 2))
+        self.combo_projeto_global.bind("<<ComboboxSelected>>", self._atualizar_desc_projeto)
+        self.lbl_desc_proj = tk.Label(
+            b1,
+            text=DESCRICOES_PROJETOS["818 GAP"],
+            bg=TEMA["campo"],
+            fg=TEMA["texto_sec"],
+            font=("Segoe UI", 7),
+            wraplength=200,
+            justify="left",
+            anchor="w",
+        )
+        self.lbl_desc_proj.pack(fill="x")
+
+        # Bloco 2: Planilha Modelo Salva
+        b2 = tk.Frame(card, bg=TEMA["campo"], highlightbackground=TEMA["borda"], highlightthickness=1, padx=10, pady=7)
+        b2.grid(row=0, column=1, sticky="nsew", pady=(0, 8))
+
+        b2_top = tk.Frame(b2, bg=TEMA["campo"])
+        b2_top.pack(fill="x")
+        tk.Label(b2_top, text="MODELO DA FICHA", bg=TEMA["campo"], fg=TEMA["texto_suave"], font=("Segoe UI", 7, "bold")).pack(side="left")
+        self.badge_modelo = tk.Label(b2_top, text="Pendente", bg=TEMA["ambar_bg"], fg=TEMA["ambar_fg"], font=("Segoe UI", 7, "bold"), padx=6, pady=1)
+        self.badge_modelo.pack(side="right")
+
+        self.lbl_modelo = tk.Label(
+            b2,
+            text="Nenhum modelo selecionado",
+            bg=TEMA["campo"],
+            fg=TEMA["texto_sec"],
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        )
+        self.lbl_modelo.pack(fill="x", pady=(6, 6))
+
+        b2_btns = tk.Frame(b2, bg=TEMA["campo"])
+        b2_btns.pack(fill="x")
+        self.btn_selecionar_modelo = criar_botao(
+            b2_btns,
+            "Selecionar",
+            self.selecionar_modelo,
+            bg=TEMA["azul"],
+            fg="#FFFFFF",
+            padx=10,
+            pady=4,
+            font_size=8,
+        )
+        self.btn_selecionar_modelo.pack(side="left")
+        self.btn_esquecer_modelo = criar_botao(
+            b2_btns,
+            "Esquecer",
+            self.esquecer_modelo,
+            bg=TEMA["cinza_btn"],
+            fg=TEMA["texto_sec"],
+            padx=8,
+            pady=4,
+            font_size=8,
+        )
+
+        # Bloco 3: Indicadores (Ensaios / Conferidas)
+        b3 = tk.Frame(card, bg=TEMA["campo"], highlightbackground=TEMA["borda"], highlightthickness=1, padx=10, pady=7)
+        b3.grid(row=1, column=0, sticky="nsew", padx=(0, 6))
+        tk.Label(b3, text="TOTAL DE ENSAIOS / CONFERIDAS", bg=TEMA["campo"], fg=TEMA["texto_suave"], font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x")
+        self.lbl_kpi_ensaios = tk.Label(b3, text="0 ensaios  •  0 / 0 rev.", bg=TEMA["campo"], fg=TEMA["texto"], font=("Segoe UI", 9, "bold"), anchor="w")
+        self.lbl_kpi_ensaios.pack(fill="x", pady=(3, 0))
+
+        # Bloco 4: Alinhamento 866 × 889/804
+        self.box_alinhamento = tk.Frame(card, bg=TEMA["campo"], highlightbackground=TEMA["borda"], highlightthickness=1, padx=10, pady=7)
+        self.box_alinhamento.grid(row=1, column=1, sticky="nsew")
+        self.lbl_alin_titulo = tk.Label(self.box_alinhamento, text="ALINHAMENTO 866 × 889/804", bg=TEMA["campo"], fg=TEMA["texto_suave"], font=("Segoe UI", 7, "bold"), anchor="w")
+        self.lbl_alin_titulo.pack(fill="x")
+        self.lbl_kpi_alinhamento = tk.Label(self.box_alinhamento, text="Inativo (só 866 + 889/804)", bg=TEMA["campo"], fg=TEMA["texto_sec"], font=("Segoe UI", 9, "bold"), anchor="w")
+        self.lbl_kpi_alinhamento.pack(fill="x", pady=(3, 0))
+
+    def _construir_painel_fichas(self, parent):
+        hdr_sec = tk.Frame(parent, bg=TEMA["bg"])
+        hdr_sec.pack(fill="x", pady=(0, 6))
+
+        tk.Label(
+            hdr_sec,
+            text="FICHAS DE PRODUÇÃO CARREGADAS",
+            bg=TEMA["bg"],
+            fg=TEMA["texto_sec"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+
+        tk.Label(
+            hdr_sec,
+            text="Ctrl / Shift (ou Ctrl+A) para múltipla seleção • Duplo clique para revisar e ajustar",
+            bg=TEMA["bg"],
+            fg=TEMA["texto_suave"],
+            font=("Segoe UI", 8),
+        ).pack(side="right")
+
+        card_ext, card = criar_card(parent, padx=12, pady=10)
+        card_ext.pack(fill="both", expand=True)
+
+        toolbar = tk.Frame(card, bg=TEMA["card"])
+        toolbar.pack(fill="x", pady=(0, 8))
+
+        criar_botao(toolbar, "+ Adicionar Documentos", self.adicionar_documentos, bg=TEMA["azul"], fg="#FFFFFF", padx=12, pady=6, font_size=8).pack(side="left", padx=(0, 6))
+        criar_botao(toolbar, "✎ Revisar / Editar", self.abrir_conferencia_selecionado, bg=TEMA["azul_bg"], fg=TEMA["azul_fg"], padx=11, pady=6, font_size=8).pack(side="left", padx=(0, 6))
+        criar_botao(toolbar, "✕ Remover Estacas (Seleção)", self.remover_estacas_selecionadas, bg=TEMA["ambar_bg"], fg=TEMA["ambar_fg"], padx=11, pady=6, font_size=8).pack(side="left", padx=(0, 6))
+
+        criar_botao(toolbar, "Remover Ficha(s)", self.remover_documento, bg=TEMA["vermelho_bg"], fg=TEMA["vermelho_fg"], padx=10, pady=6, font_size=8).pack(side="right")
+
+        tree_wrap = tk.Frame(card, bg=TEMA["campo"], highlightbackground=TEMA["borda"], highlightthickness=1)
+        tree_wrap.pack(fill="both", expand=True)
+
+        cols = ("doc", "projeto", "equipe", "ensaios", "espessura", "saida", "status")
+        self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=8, selectmode="extended", style="CP.Treeview")
+        self.tree.tag_configure("conferido", background=TEMA["verde_bg"], foreground=TEMA["verde_fg"])
+        self.tree.tag_configure("pendente", background=TEMA["campo"], foreground=TEMA["texto"])
+        self.tree.tag_configure("impar", background=TEMA["zebra"], foreground=TEMA["texto"])
+
+        for col_id, titulo, largura, anchor in (
+            ("doc", "Arquivo Carregado", 210, "w"),
+            ("projeto", "Projeto", 120, "center"),
+            ("equipe", "Encarregado (X)", 135, "center"),
+            ("ensaios", "Ensaios", 120, "center"),
+            ("espessura", "Espessura", 80, "center"),
+            ("saida", "Arquivo Final (.xlsx)", 250, "w"),
+            ("status", "Status", 100, "center"),
+        ):
+            self.tree.heading(col_id, text=titulo)
+            self.tree.column(col_id, width=largura, anchor=anchor)
+
+        self.tree.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview, style="CP.Vertical.TScrollbar")
+        scrollbar.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=scrollbar.set)
+
+        self.tree.bind("<Double-1>", self.abrir_conferencia_evento)
+        self.tree.bind("<Delete>", lambda e: self.remover_documento())
+        self.tree.bind("<Control-a>", self._selecionar_todas_fichas)
+        self.tree.bind("<Control-A>", self._selecionar_todas_fichas)
+
+        # Estado vazio sobre a tabela
+        self.empty_state = tk.Frame(tree_wrap, bg=TEMA["campo"])
+        tk.Label(
+            self.empty_state,
+            text="Nenhuma ficha carregada ainda",
+            bg=TEMA["campo"],
+            fg=TEMA["texto"],
+            font=("Segoe UI", 11, "bold"),
+        ).pack(pady=(0, 4))
+        tk.Label(
+            self.empty_state,
+            text="Clique em 'Procurar' ou '+ Adicionar Documentos' para carregar planilhas Excel, Word ou PDF.\nAo carregar 866 junto com 889 ou 804, os furos próximos são alinhados automaticamente.",
+            bg=TEMA["campo"],
+            fg=TEMA["texto_sec"],
+            font=("Segoe UI", 8),
+            justify="center",
+        ).pack(pady=(0, 10))
+        criar_botao(
+            self.empty_state,
+            "+ Selecionar Arquivos Agora",
+            self.adicionar_documentos,
+            bg=TEMA["azul"],
+            fg="#FFFFFF",
+            padx=16,
+            pady=7,
+            font_size=9,
+        ).pack()
+
+    def _construir_barra_acoes_rodape(self, parent):
+        sep = tk.Frame(parent, bg=TEMA["borda"], height=1)
+        sep.pack(side="bottom", fill="x")
+
+        bar = tk.Frame(parent, bg=TEMA["header"], padx=16, pady=10)
+        bar.pack(side="bottom", fill="x")
+
+        self.lbl_prontidao = tk.Label(
+            bar,
+            text="Selecione a planilha modelo e carregue suas fichas para exportar.",
+            bg=TEMA["header"],
+            fg=TEMA["texto_sec"],
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.lbl_prontidao.pack(side="left", fill="x", expand=True)
+
+        criar_botao(
+            bar,
+            "SALVAR PDF COMPLETO",
+            lambda: self.iniciar_processamento_async(gerar_pdf=True),
+            bg=TEMA["azul"],
+            fg="#FFFFFF",
+            padx=18,
+            pady=8,
+            font_size=9,
+        ).pack(side="right", padx=(8, 0))
+
+        criar_botao(
+            bar,
+            "Gerar Apenas Excel (.xlsx)",
+            lambda: self.iniciar_processamento_async(gerar_pdf=False),
+            bg=TEMA["primaria"],
+            fg="#FFFFFF",
+            padx=16,
+            pady=8,
+            font_size=9,
+        ).pack(side="right", padx=(8, 0))
+
+        criar_botao(
+            bar,
+            "Limpar Tudo",
+            self.limpar_documentos,
+            bg=TEMA["cinza_btn"],
+            fg=TEMA["texto"],
+            padx=14,
+            pady=8,
+            font_size=9,
+        ).pack(side="right")
+
+    def _construir_barra_status(self, parent):
+        st = tk.Frame(parent, bg=TEMA["bg_status"], height=28, padx=16)
+        st.pack(side="bottom", fill="x")
+        st.pack_propagate(False)
+
+        self.lbl_status_esq = tk.Label(
+            st,
+            text="● Aguardando planilha modelo",
+            bg=TEMA["bg_status"],
+            fg=TEMA["texto_sec"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.lbl_status_esq.pack(side="left", fill="y")
+
+        criar_botao(
+            st,
+            "▤ Pré-visualizar Ficha Selecionada",
+            self.abrir_conferencia_selecionado,
+            bg=TEMA["bg_status"],
+            fg=TEMA["azul_fg"],
+            padx=6,
+            pady=2,
+            font_size=8,
+            bold=False,
+        ).pack(side="right")
+
+    # ------------------------------------------------------------------
+    # INTERAÇÕES, PERSISTÊNCIA DO MODELO E GESTÃO DE FICHAS
+    # ------------------------------------------------------------------
+
+    def _atualizar_desc_projeto(self, event=None):
+        proj = self.combo_projeto_global.get()
+        self.lbl_desc_proj.config(text=DESCRICOES_PROJETOS.get(proj, ""))
+
+    def _selecionar_todas_fichas(self, event=None):
+        children = self.tree.get_children()
+        if children:
+            self.tree.selection_set(children)
+        return "break"
+
+    def _selecionar_ficha_por_indice(self, idx: int):
+        children = self.tree.get_children()
+        if 0 <= idx < len(children):
+            self.tree.selection_set(children[idx])
+            self.tree.see(children[idx])
+
+    def _abrir_conferencia_indice(self, idx: int):
+        if 0 <= idx < len(self.tarefas):
+            self._selecionar_ficha_por_indice(idx)
+            JanelaConferencia(
+                self.root,
+                self.tarefas[idx],
+                self.recalcular_alinhamentos,
+                todas_tarefas=self.tarefas,
+            )
+
+    def _aplicar_estado_modelo_ui(self, caminho: str, nome_exibicao: str = ""):
+        """Atualiza o cartão e os indicadores da planilha modelo."""
+        self.caminho_modelo = caminho
+        self.nome_modelo_exib = nome_exibicao or (os.path.basename(caminho) if caminho else "")
+
+        if caminho:
+            curto = self.nome_modelo_exib if len(self.nome_modelo_exib) <= 28 else self.nome_modelo_exib[:25] + "…"
+            self.lbl_modelo.config(text=curto, fg=TEMA["texto"])
+            self.badge_modelo.config(text="✓ Salvo", bg=TEMA["verde_bg"], fg=TEMA["verde_fg"])
+            self.btn_selecionar_modelo.config(text="Trocar")
+            if not self.btn_esquecer_modelo.winfo_ismapped():
+                self.btn_esquecer_modelo.pack(side="left", padx=(6, 0))
+        else:
+            self.lbl_modelo.config(text="Nenhum modelo selecionado", fg=TEMA["texto_sec"])
+            self.badge_modelo.config(text="Pendente", bg=TEMA["ambar_bg"], fg=TEMA["ambar_fg"])
+            self.btn_selecionar_modelo.config(text="Selecionar")
+            if self.btn_esquecer_modelo.winfo_ismapped():
+                self.btn_esquecer_modelo.pack_forget()
+
+        self._renderizar_tiles_arquivos()
+        self._atualizar_prontidao()
+
+    def _carregar_modelo_salvo(self):
+        caminho, nome_exib = carregar_modelo_config()
+        if caminho and os.path.isfile(caminho):
+            self._aplicar_estado_modelo_ui(caminho, nome_exib)
+        else:
+            self._aplicar_estado_modelo_ui("")
+
+    def selecionar_modelo(self):
+        caminho = filedialog.askopenfilename(title="Selecione a planilha Excel modelo", filetypes=[("Planilhas Excel", "*.xlsx")])
+        if caminho:
+            salvar_modelo_config(caminho)
+            self._aplicar_estado_modelo_ui(caminho, os.path.basename(caminho))
+
+    def esquecer_modelo(self):
+        if not self.caminho_modelo:
+            return
+        if messagebox.askyesno(
+            "Esquecer Planilha Modelo",
+            "Deseja remover a planilha modelo salva?\nNa próxima vez será necessário selecioná-la novamente.",
+        ):
+            limpar_modelo_config()
+            self._aplicar_estado_modelo_ui("")
+
+    def abrir_ultima_pasta_saida(self):
+        if not self.ultima_pasta_saida or not os.path.isdir(self.ultima_pasta_saida):
+            messagebox.showinfo("Pasta de Saída", "Nenhuma pasta de exportação foi utilizada nesta sessão ainda.")
+            return
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(self.ultima_pasta_saida)
+            else:
+                subprocess.Popen(["xdg-open", self.ultima_pasta_saida])
+        except Exception as e:
+            messagebox.showwarning("Aviso", f"Não foi possível abrir a pasta:\n{e}")
+
+    def recalcular_alinhamentos(self):
+        self.total_pares_alinhados = alinhar_ensaios_866_889_804(self.tarefas)
+        self.atualizar_tabela()
+
+    def adicionar_documentos(self):
+        caminhos = filedialog.askopenfilenames(
+            title="Selecione os documentos de produção",
+            filetypes=[
+                ("Suportados", "*.xlsx *.xls *.docx *.pdf"),
+                ("Excel", "*.xlsx *.xls"),
+                ("Word", "*.docx"),
+                ("PDF", "*.pdf"),
+            ],
+        )
+        if not caminhos:
+            return
+
+        projeto_selecionado = self.combo_projeto_global.get()
+        docs_existentes = {t["doc"] for t in self.tarefas}
+        erros_leitura = []
+
+        for c in caminhos:
+            if c in docs_existentes:
+                continue
+            try:
+                data_p, proj, esp, equipe, registros = extrair_dados_documento(c)
+                proj_tipo = MAPA_NOMES_PROJ.get(proj, projeto_selecionado)
+                if proj in MAPA_NOMES_PROJ:
+                    self.combo_projeto_global.set(proj_tipo)
+                    self._atualizar_desc_projeto()
+                self.tarefas.append({
+                    "doc": c,
+                    "saida": gerar_nome_arquivo_saida(c, proj_tipo, equipe),
+                    "data_producao": data_p,
+                    "codigo_projeto": proj_tipo,
+                    "projeto_tipo": proj_tipo,
+                    "equipe": equipe,
+                    "espessura_global": esp,
+                    "registros": registros,
+                    "linhas_planilha": gerar_subtrechos(registros, projeto_tipo=proj_tipo),
+                    "alinhados_count": 0,
+                    "conferido": False,
+                })
+            except Exception as e:
+                erros_leitura.append(f"• {os.path.basename(c)}: {e}")
+
+        self.recalcular_alinhamentos()
+        if erros_leitura:
+            messagebox.showwarning("Aviso", "Erro ao ler alguns arquivos:\n\n" + "\n".join(erros_leitura))
+        elif len(caminhos) == 1 and self.tarefas:
+            JanelaConferencia(self.root, self.tarefas[-1], self.recalcular_alinhamentos, todas_tarefas=self.tarefas)
+
+    def abrir_conferencia_evento(self, event):
+        item_id = self.tree.identify_row(event.y)
+        if item_id:
+            self._abrir_conferencia_indice(self.tree.index(item_id))
+
+    def abrir_conferencia_selecionado(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("Aviso", "Selecione uma ficha na tabela para revisar ou editar.")
+            return
+        self._abrir_conferencia_indice(self.tree.index(sel[0]))
+
+    def remover_estacas_selecionadas(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning(
+                "Nenhuma Ficha Selecionada",
+                "Selecione uma ou mais fichas na tabela para remover as estacas de ensaio.\n\n"
+                "Dica: segure Ctrl ou Shift (ou pressione Ctrl+A) para selecionar várias fichas de uma vez.",
+            )
+            return
+
+        indices = [self.tree.index(item) for item in sel]
+        nomes = [os.path.basename(self.tarefas[i]["doc"]) for i in indices]
+        lista_nomes = "\n".join(f"• {n}" for n in nomes[:6])
+        if len(nomes) > 6:
+            lista_nomes += f"\n... e mais {len(nomes) - 6} ficha(s)"
+
+        if not messagebox.askyesno(
+            "Remover Estacas de Ensaio em Lote",
+            f"Deseja remover todas as Estacas de Ensaio das {len(indices)} ficha(s) selecionada(s)?\n\n{lista_nomes}",
+        ):
+            return
+
+        for idx in indices:
+            for linha in self.tarefas[idx]["linhas_planilha"]:
+                linha["estaca_ensaio"] = ""
+                linha["estaca_ensaio_orig"] = ""
+                linha["trava_ensaio"] = True
+                linha["alinhado_com_866"] = False
+
+        self.recalcular_alinhamentos()
+
+        children = self.tree.get_children()
+        itens_manter = [children[i] for i in indices if 0 <= i < len(children)]
+        if itens_manter:
+            self.tree.selection_set(itens_manter)
+
+    def remover_documento(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("Aviso", "Selecione uma ou mais fichas na tabela para remover.")
+            return
+        for idx in sorted((self.tree.index(item) for item in sel), reverse=True):
+            del self.tarefas[idx]
+        self.recalcular_alinhamentos()
+
+    def limpar_documentos(self):
+        if not self.tarefas:
+            return
+        if messagebox.askyesno("Limpar Lista", "Deseja remover todas as fichas carregadas?"):
+            self.tarefas.clear()
+            self.recalcular_alinhamentos()
+
+    def _atualizar_prontidao(self):
+        qtd = len(self.tarefas)
+        total_ensaios = sum(len(t["linhas_planilha"]) for t in self.tarefas)
+
+        if not self.caminho_modelo and qtd == 0:
+            self.lbl_prontidao.config(text="Selecione a planilha modelo (.xlsx) e carregue suas fichas para exportar.", fg=TEMA["texto_sec"])
+        elif not self.caminho_modelo:
+            self.lbl_prontidao.config(text="⚠ Selecione a planilha modelo (.xlsx) para liberar a exportação.", fg=TEMA["ambar_fg"])
+        elif qtd == 0:
+            self.lbl_prontidao.config(text="✓ Modelo salvo e pronto! Adicione suas fichas para gerar Excel ou PDF.", fg=TEMA["azul_fg"])
+        else:
+            self.lbl_prontidao.config(text=f"✓ Pronto para exportar {qtd} ficha(s) ({total_ensaios} ensaios) em Excel ou PDF.", fg=TEMA["verde_fg"])
+
+        st_modelo = "✓ Planilha modelo pronta" if self.caminho_modelo else "⚠ Modelo pendente"
+        st_alin = f"Alinhados: {self.total_pares_alinhados}" if self.total_pares_alinhados > 0 else "Alinhamento: inativo"
+        cor_st = TEMA["verde_fg"] if (self.caminho_modelo and qtd > 0) else TEMA["texto_sec"]
+        self.lbl_status_esq.config(
+            text=f"{st_modelo}   •   Fichas: {qtd}   •   Ensaios: {total_ensaios}   •   {st_alin}",
+            fg=cor_st,
+        )
+
+    def atualizar_tabela(self):
+        self.tree.delete(*self.tree.get_children())
+        total_ensaios = 0
+        total_conferidas = 0
+
+        for idx, t in enumerate(self.tarefas):
+            linhas = t["linhas_planilha"]
+            qtd = len(linhas)
+            com_estaca = sum(1 for l in linhas if str(l.get("estaca_ensaio") or "").strip())
+            total_ensaios += qtd
+            if t["conferido"]:
+                total_conferidas += 1
+
+            esp = f"{t['espessura_global']} cm" if t["espessura_global"] not in (None, '"') else "—"
+            equipe_txt = t.get("equipe") or "—"
+            alinhados = t.get("alinhados_count", 0)
+
+            if qtd > 0 and com_estaca == 0:
+                ensaios_txt = f"{qtd} (sem estaca)"
+            elif alinhados > 0:
+                ensaios_txt = f"{qtd} ({alinhados} alin.)"
+            else:
+                ensaios_txt = str(qtd)
+
+            status_txt = "✓ Conferido" if t["conferido"] else "● Revisar"
+            tag = ("conferido",) if t["conferido"] else (("impar",) if idx % 2 == 1 else ("pendente",))
+
+            self.tree.insert(
+                "",
+                "end",
+                values=(
+                    os.path.basename(t["doc"]),
+                    t["projeto_tipo"],
+                    equipe_txt,
+                    ensaios_txt,
+                    esp,
+                    t["saida"],
+                    status_txt,
+                ),
+                tags=tag,
+            )
+
+        self.lbl_kpi_ensaios.config(text=f"{total_ensaios} ensaios  •  {total_conferidas} / {len(self.tarefas)} rev.")
+
+        if self.total_pares_alinhados > 0:
+            self.box_alinhamento.config(bg=TEMA["verde_bg"], highlightbackground=TEMA["verde_borda"])
+            self.lbl_alin_titulo.config(bg=TEMA["verde_bg"], fg=TEMA["verde_fg"])
+            self.lbl_kpi_alinhamento.config(
+                text=f"✓ {self.total_pares_alinhados} furo(s) alinhado(s)",
+                bg=TEMA["verde_bg"],
+                fg=TEMA["verde_fg"],
+            )
+        else:
+            tem_866 = any(_obter_codigo_projeto(t) == "866" for t in self.tarefas)
+            tem_sup = any(_obter_codigo_projeto(t) in ("889", "804") for t in self.tarefas)
+            txt_alin = "Sem trechos próximos" if (tem_866 and tem_sup) else "Inativo (só 866 + 889/804)"
+            self.box_alinhamento.config(bg=TEMA["campo"], highlightbackground=TEMA["borda"])
+            self.lbl_alin_titulo.config(bg=TEMA["campo"], fg=TEMA["texto_suave"])
+            self.lbl_kpi_alinhamento.config(text=txt_alin, bg=TEMA["campo"], fg=TEMA["texto_sec"])
+
+        if not self.tarefas:
+            self.empty_state.place(relx=0.5, rely=0.55, anchor="center")
+        else:
+            self.empty_state.place_forget()
+
+        self._renderizar_tiles_arquivos()
+        self._atualizar_prontidao()
+
+    def iniciar_processamento_async(self, gerar_pdf: bool):
+        if not self.caminho_modelo or not os.path.isfile(self.caminho_modelo):
+            caminho_rec, nome_rec = carregar_modelo_config()
+            if caminho_rec and os.path.isfile(caminho_rec):
+                self._aplicar_estado_modelo_ui(caminho_rec, nome_rec)
+            else:
+                self._aplicar_estado_modelo_ui("")
+                messagebox.showerror("Modelo Necessário", "Selecione a planilha modelo Excel (.xlsx) antes de exportar.")
+                return
+        if not self.tarefas:
+            messagebox.showerror("Sem Documentos", "Carregue pelo menos uma ficha antes de exportar.")
+            return
+
+        titulo_pasta = "Selecione a pasta de destino para os PDFs" if gerar_pdf else "Selecione a pasta de destino"
+        pasta = filedialog.askdirectory(title=titulo_pasta)
+        if not pasta:
+            return
+        self.ultima_pasta_saida = pasta
+
+        self.janela_progresso = criar_modal_progresso(
+            self.root,
+            "Gerando PDF..." if gerar_pdf else "Gerando Planilhas...",
+            "Exportando páginas preenchidas para PDF..." if gerar_pdf else "Gerando planilhas finais (.xlsx)...",
+            largura=380,
+        )
+
+        caminho_modelo_snap = self.caminho_modelo
+        tarefas_snap = [
+            {
+                **t,
+                "linhas_planilha": [dict(l) for l in t["linhas_planilha"]],
+            }
+            for t in self.tarefas
+        ]
+        threading.Thread(
+            target=self._executar_processamento_thread,
+            args=(pasta, gerar_pdf, caminho_modelo_snap, tarefas_snap),
+            daemon=True,
+        ).start()
+
+    def _executar_processamento_thread(self, pasta: str, gerar_pdf: bool, caminho_modelo: str, tarefas_snap):
+        sucessos, erros = 0, []
+        temp_dir = tempfile.mkdtemp(prefix="extracao_cp_pdf_") if gerar_pdf else None
+
+        try:
+            if gerar_pdf:
+                with ExcelPdfConverterSession() as conversor:
+                    for idx_t, tarefa in enumerate(tarefas_snap):
+                        try:
+                            temp_xlsx = os.path.join(temp_dir, f"temp_ficha_{idx_t}.xlsx")
+                            _, nome_aba = salvar_planilha_final(
+                                caminho_modelo,
+                                temp_xlsx,
+                                tarefa["data_producao"],
+                                tarefa["codigo_projeto"],
+                                tarefa["espessura_global"],
+                                tarefa["linhas_planilha"],
+                                projeto_tipo=tarefa["projeto_tipo"],
+                                ajustar_area_impressao_preenchida=True,
+                                equipe=tarefa.get("equipe", ""),
+                            )
+                            nome_pdf = os.path.splitext(tarefa["saida"])[0] + ".pdf"
+                            ok, detalhe_erro = conversor.converter(temp_xlsx, nome_aba, os.path.join(pasta, nome_pdf))
+                            if not ok:
+                                raise RuntimeError(f"Falha ao converter para PDF:\n{detalhe_erro[:400]}")
+                            sucessos += 1
+                        except Exception as e:
+                            erros.append(f"• {os.path.basename(tarefa['doc'])}: {e}")
+            else:
+                for tarefa in tarefas_snap:
+                    try:
+                        salvar_planilha_final(
+                            caminho_modelo,
+                            os.path.join(pasta, tarefa["saida"]),
+                            tarefa["data_producao"],
+                            tarefa["codigo_projeto"],
+                            tarefa["espessura_global"],
+                            tarefa["linhas_planilha"],
+                            projeto_tipo=tarefa["projeto_tipo"],
+                            ajustar_area_impressao_preenchida=False,
+                            equipe=tarefa.get("equipe", ""),
+                        )
+                        sucessos += 1
+                    except Exception as e:
+                        erros.append(f"• {os.path.basename(tarefa['doc'])}: {e}")
+        finally:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+        def _finalizar_ui():
+            with suppress(Exception):
+                self.janela_progresso.destroy()
+
+            label_qtd = "PDFs gerados" if gerar_pdf else "Planilhas geradas"
+            titulo_fim = "Exportação em PDF concluída!" if gerar_pdf else "Processamento concluído!"
+            msg = f"{titulo_fim}\n\n• {label_qtd}: {sucessos}"
+            if erros:
+                msg += "\n• Erros:\n" + "\n".join(erros)
+                messagebox.showwarning("Aviso", msg)
+            else:
+                messagebox.showinfo("Sucesso", msg)
+
+        self.root.after(0, _finalizar_ui)
+
+
+def iniciar(root, voltar_menu_callback=None):
+    """Ponto de entrada integrado chamado pela Central Modular."""
+    app = ExtracaoCPApp(root, voltar_menu_callback=voltar_menu_callback)
+    root._modulo_ativo = app
+    return app
+
+
+def main():
+    try:
+        root = tk.Tk()
+        iniciar(root)
+        root.mainloop()
+    except Exception:
+        erro = traceback.format_exc()
+        try:
+            temp_root = tk.Tk()
+            temp_root.withdraw()
+            messagebox.showerror("Erro ao iniciar o programa", erro)
+        except Exception:
+            print(erro)
+
+
+if __name__ == "__main__":
+    main()
+# === FIM DA PARTE 3 ===
