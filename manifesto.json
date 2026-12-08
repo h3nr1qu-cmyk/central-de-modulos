@@ -1,8 +1,8 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-07 17:48:52",
+  "atualizado_em": "2026-12-08 06:55:44",
   "publicado_por": "Henrique Felismino Neto",
-  "db_usuarios_sha256": "3bf0378a4cf80c49d1c5bea659ae001c0c9df36f1406bd3e0985a023c8f1ca06",
+  "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
     "versao": "5.9",
     "arquivo": "CENTRAL_FERRAMENTAS 5.9.py",
