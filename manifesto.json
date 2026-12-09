@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-09 11:00:00",
+  "atualizado_em": "2026-12-09 11:53:05",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -23,17 +23,6 @@
       "atualizado_em": "2026-12-07 09:58:13",
       "publicado_por": "Henrique Felismino Neto"
     },
-    "PREENCHIMENTO DE VAZIOS 2.8.py": {
-      "arquivo": "PREENCHIMENTO DE VAZIOS 2.8.py",
-      "nome": "4. Preenchimento de Vazios",
-      "descricao": "Lançamento automático de CPs na aba DADOS via XML com leitor universal (VAZIOS CP, Extração Consolidada, CSV e outros).",
-      "icone": "📊",
-      "cor": "#2563EB",
-      "sha256": "56cf64c5a7426ffa51477e16a2f83d133a89754bf1877a6ee33faf97ffcd5077",
-      "tamanho": 161843,
-      "atualizado_em": "2026-12-07 09:58:19",
-      "publicado_por": "Henrique Felismino Neto"
-    },
     "RELATORIO DE CAP 3.4.py": {
       "arquivo": "RELATORIO DE CAP 3.4.py",
       "nome": "1. Relatório de Chegada de CAP",
@@ -54,6 +43,17 @@
       "sha256": "4ba715772a3a88237bd1dd08c77f7af5d708ba9595bb90f25b711d14b6e23023",
       "tamanho": 305145,
       "atualizado_em": "2026-12-08 08:51:16",
+      "publicado_por": "Henrique Felismino Neto"
+    },
+    "PREENCHIMENTO DE VAZIOS 2.9.py": {
+      "arquivo": "PREENCHIMENTO DE VAZIOS 2.9.py",
+      "nome": "4. Preenchimento de Vazios",
+      "descricao": "Lançamento automático de CPs na aba DADOS via XML com leitor universal (VAZIOS CP, Extração Consolidada, CSV e outros).",
+      "icone": "📊",
+      "cor": "#2563EB",
+      "sha256": "ef3f7a150d3ff41b908208179511d83a4cd2335c1cce3ad5e6d1b3a5df90b3c5",
+      "tamanho": 168698,
+      "atualizado_em": "2026-12-09 11:53:05",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
