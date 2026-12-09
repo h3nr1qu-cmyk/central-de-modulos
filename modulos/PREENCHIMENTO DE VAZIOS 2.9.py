@@ -1,0 +1,4554 @@
+from contextlib import suppress
+import csv
+import os
+import re
+import sys
+import json
+import math
+import time
+import shutil
+import zipfile
+import threading
+import unicodedata
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+from xml.sax.saxutils import escape
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+import openpyxl
+
+
+# ==============================================================================
+# METADADOS PARA A CENTRAL MODULAR
+# ==============================================================================
+
+MODULO_INFO = {
+    "nome": "4. Preenchimento de Vazios",
+    "descricao": "Lançamento automático de CPs na aba DADOS via XML com leitor universal (VAZIOS CP, Extração Consolidada, CSV e outros).",
+    "cor": "#2563EB",
+    "icone": "📊",
+    "ordem": 4,
+}
+
+
+# ==============================================================================
+# CONFIGURAÇÕES E REGRAS DE MAPEAMENTO
+# ==============================================================================
+
+EXCEL_EPOCH = date(1899, 12, 30)
+RODOVIA_PADRAO = "SP-280"
+FATOR_TEMPERATURA_PADRAO = 0.9971
+MAX_CPS_POR_LOTE = 21  # Lotes acima de 21 CPs são divididos automaticamente
+
+
+def obter_caminho_prefs() -> str:
+    """Salva preferências em pasta gravável do usuário (funciona mesmo em Arquivos de Programas)."""
+    if sys.platform.startswith("win"):
+        base_user = os.environ.get("APPDATA") or os.path.expanduser("~")
+        pasta_cfg = os.path.join(base_user, "CentralFerramentas")
+    else:
+        pasta_cfg = os.path.join(os.path.expanduser("~"), ".central_ferramentas")
+    with suppress(OSError):
+        os.makedirs(pasta_cfg, exist_ok=True)
+    return os.path.join(pasta_cfg, "preencher_dados_cp_prefs.json")
+
+
+def _obter_caminho_prefs_legado() -> str:
+    pasta_base = (
+        os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+    )
+    return os.path.join(pasta_base, "preencher_dados_cp_prefs.json")
+
+
+ARQ_PREFS = obter_caminho_prefs()
+
+TURNOS_PADRAO = ["DIURNO", "NOTURNO"]
+EQUIPES_PADRAO = ["MEZENGA", "EDER", "VANDERLEY", "DORIVAL"]
+
+FAIXA_MAP = {
+    "FAIXA 01": 1,
+    "FAIXA 02": 2,
+    "FAIXA 03": 3,
+    "FAIXA 04": 4,
+    "FAIXA DE SEGURANÇA": "FX. SEGURANÇA",
+    "ACOSTAMENTO": "AC",
+    "CABINE 01": "AVI",
+}
+
+CODIGOS_16_19_VALIDOS = {"804", "889"}
+
+PRODUTO_MAP = {
+    "818": ("GAP: NEOVIA-818", "GAP GRADED"),
+    "915": ("GAP: NEOVIA-915", "GAP GRADED"),
+    "889": ("16-19: NEOVIA-889", "16-19MM"),
+    "804": ("16-19: NEOVIA-804", "16-19MM"),
+    "866": ("BN-25-NEOVIA-866", "BN-25 MM"),
+}
+
+NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+NS_X14AC = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"
+
+ET.register_namespace("", NS_MAIN)
+ET.register_namespace("x14ac", NS_X14AC)
+
+TAG_C = f"{{{NS_MAIN}}}c"
+TAG_V = f"{{{NS_MAIN}}}v"
+TAG_F = f"{{{NS_MAIN}}}f"
+TAG_IS = f"{{{NS_MAIN}}}is"
+
+# Paleta visual Dark Dashboard
+TEMA = {
+    "bg_app": "#131822",
+    "bg_topbar": "#161C28",
+    "bg_card": "#1A2130",
+    "bg_card_elev": "#212A3C",
+    "bg_tile": "#1E2636",
+    "bg_tile_hover": "#263146",
+    "bg_input": "#171E2C",
+    "bg_table": "#161D2B",
+    "bg_table_head": "#222B3E",
+    "bg_console": "#0D121C",
+    "bg_statusbar": "#10151F",
+    "border": "#2A3447",
+    "border_subtle": "#232C3D",
+    "border_input": "#2A3548",
+    "border_focus": "#3B82F6",
+    "txt_primary": "#E8EEF8",
+    "txt_secondary": "#A7B5CB",
+    "txt_muted": "#6F7F99",
+    "txt_section": "#94A3B8",
+    "txt_white": "#FFFFFF",
+    "primary": "#2563EB",
+    "primary_hover": "#1D4ED8",
+    "indigo": "#4F46E5",
+    "indigo_hover": "#4338CA",
+    "success": "#25855A",
+    "success_hover": "#1E6F4B",
+    "emerald": "#10B981",
+    "secondary": "#2A3448",
+    "secondary_hover": "#36435C",
+    "disabled_bg": "#1D2434",
+    "disabled_fg": "#53627C",
+    "danger_bg": "#2A3448",
+    "danger_hover": "#7F1D1D",
+    "danger_txt": "#F1F5F9",
+    "warn": "#F59E0B",
+    "row_odd": "#161D2B",
+    "row_even": "#1A2232",
+    "row_checked": "#14312C",
+    "row_draft": "#1A2B3D",
+    "row_merged": "#21284D",
+    "row_sel_bg": "#213C63",
+    "row_sel_fg": "#FFFFFF",
+    "footer_normal_bg": "#1E2638",
+    "footer_normal_fg": "#CBD5E1",
+    "footer_multi_bg": "#3A2B16",
+    "footer_multi_fg": "#FDE68A",
+    "footer_juncao_bg": "#23254C",
+    "footer_juncao_fg": "#C7D2FE",
+}
+
+# Regras universais de reconhecimento de cabeçalhos (suporta múltiplos modelos de planilhas)
+REGRAS_COLUNAS = {
+    "cp": {
+        "exact": {
+            "NO CP", "N CP", "CP", "NUMERO", "NUMERO CP", "NUM CP", "NO DO CP",
+            "N DO CP", "CORPO DE PROVA", "NO CORPO DE PROVA", "COD CP", "ID CP",
+            "AMOSTRA", "NO AMOSTRA", "N AMOSTRA",
+        },
+        "contains": ["NO CP", "NUM CP", "NUMERO CP", "CORPO DE PROVA", "AMOSTRA"],
+        "exclude": [
+            "ESP", "ESPESS", "DATA", "LACRE", "CONTRATO", "RG",
+            "ITEM", "QTD", "QNT", "MEDIA", "INTERVALO",
+        ],
+    },
+    "data_exec": {
+        "exact": {
+            "DATA", "DATA PRODUCAO", "DATA DE PRODUCAO", "DATA EXECUCAO",
+            "DATA DE EXECUCAO", "DATA APLICACAO", "DATA DE APLICACAO",
+            "DATA EXEC", "DT EXEC", "DT PROD", "EXECUCAO", "PRODUCAO",
+        },
+        "contains": ["DATA PROD", "DATA EXEC", "DATA APLIC", "DT PROD", "DT EXEC"],
+        "exclude": ["EXTRACAO", "SONDAGEM", "PROTOCOLO", "ENSAIO"],
+    },
+    "data_extr": {
+        "exact": {
+            "SONDAGEM", "DATA EXTRACAO", "DATA DE EXTRACAO", "DATA SONDAGEM",
+            "DT EXTRACAO", "EXTRACAO", "DATA COLETA", "DT COLETA",
+        },
+        "contains": ["DATA EXTRAC", "DT EXTRAC", "SONDAGEM", "DATA COLETA", "DT COLETA"],
+        "exclude": ["ESTACA"],
+    },
+    "data_prot": {
+        "exact": {
+            "PROTOCOLO", "DATA PROTOCOLO", "DATA DO PROTOCOLO",
+            "DT PROTOCOLO", "DATA ENSAIO", "DT ENSAIO",
+        },
+        "contains": ["PROTOCOLO", "DATA ENSAIO"],
+        "exclude": ["NO PROTOCOLO", "NUM PROTOCOLO"],
+    },
+    "pista": {
+        "exact": {"LADO", "PISTA", "SENTIDO", "SENTIDO / PISTA", "PISTA / SENTIDO"},
+        "contains": ["PISTA", "SENTIDO"],
+        "exclude": [],
+    },
+    "faixa": {
+        "exact": {"FAIXA", "FX", "FAIXA DE ROLAMENTO"},
+        "contains": ["FAIXA"],
+        "exclude": ["CP", "VAZIO", "GRANULOM"],
+    },
+    "estaca_ini": {
+        "exact": {
+            "ESTACA INICIAL", "EST INICIAL", "EST INI", "KM INICIAL",
+            "KM INI", "INICIO", "ESTACA INI", "TRECHO INICIAL", "TRECHO INI",
+        },
+        "contains": ["ESTACA INI", "EST INI", "KM INI", "TRECHO INI", "SEG INI"],
+        "exclude": [],
+    },
+    "estaca_fim": {
+        "exact": {
+            "ESTACA FINAL", "EST FINAL", "EST FIM", "KM FINAL",
+            "KM FIM", "FIM", "ESTACA FIM", "TRECHO FINAL", "TRECHO FIM",
+        },
+        "contains": [
+            "ESTACA FIM", "ESTACA FINAL", "EST FIM", "EST FINAL",
+            "KM FIM", "KM FINAL", "TRECHO FIM", "TRECHO FINAL", "SEG FIM",
+        ],
+        "exclude": [],
+    },
+    "estaca": {
+        "exact": {
+            "ESTACA", "ESTACA EXTRACAO", "ESTACA DA EXTRACAO", "EST EXTRACAO",
+            "KM", "KM EXTRACAO", "LOCALIZACAO", "ESTACA CP",
+        },
+        "contains": ["ESTACA EXTRAC", "EST EXTRAC", "KM EXTRAC", "ESTACA CP"],
+        "exclude": ["INI", "FIM", "FINAL"],
+    },
+    "posicao": {
+        "exact": {"POSICAO", "BORDO", "POS", "POSICAO EXTRACAO", "LOCAL"},
+        "contains": ["POSICAO", "BORDO"],
+        "exclude": [],
+    },
+    "espes_proj": {
+        "exact": {
+            "ESP PROJETO CM", "ESP PROJETO", "ESPESSURA PROJETO", "ESPESSURA PROJETO CM",
+            "ESPES PROJETO", "ESPES PROJ", "ESP PROJ CM", "ESP PROJ",
+            "ESPESSURA DE PROJETO", "ESP PROJETO MM", "ESPESSURA PROJETO MM",
+        },
+        "contains": ["ESP PROJ", "ESPES PROJ", "ESPESSURA PROJ", "ESPESSURA DE PROJ"],
+        "exclude": ["MEDIA"],
+    },
+    "espes": {
+        "exact": {
+            "ESPES CM", "ESP CP CM", "ESP CP", "ESPESSURA", "ESPESSURA CM",
+            "ESPESSURA CP", "ESPESSURA CP CM", "ESP CM", "ESPESSURA REAL",
+            "ESPESSURA MEDIDA", "ESP MM", "ESP CP MM", "ESPESSURA MM",
+        },
+        "contains": ["ESP CP", "ESPES", "ESPESSURA"],
+        "exclude": ["PROJ", "MEDIA", "RELACAO", "DESVIO", "DIFERENCA"],
+    },
+    "ms": {
+        "exact": {
+            "AO AR G", "PESO AO AR G", "PESO AO AR", "MASSA AO AR", "MASSA AO AR G",
+            "PESO SECO G", "PESO SECO", "MASSA SECA", "MASSA SECA G",
+            "MS", "MS G", "AO AR", "PESOS G AO AR", "MASSAS G AO AR",
+        },
+        "contains": ["AO AR", "PESO SECO", "MASSA SECA", "PESO AR", "MASSA AR"],
+        "exclude": ["SAT", "SSS", "IMERS"],
+    },
+    "mss": {
+        "exact": {
+            "SATURADO G", "PESO SSS G", "PESO SSS", "MASSA SSS", "MASSA SSS G",
+            "PESO SATURADO G", "PESO SATURADO", "MASSA SATURADA", "MASSA SATURADA G",
+            "MASSA SAT", "PESO SAT", "SATURADO", "SSS", "MSS", "MSS G",
+            "PESOS G SSS", "PESOS G SATURADO", "MASSAS G SSS", "MASSAS G SATURADO",
+        },
+        "contains": [
+            "SATURAD", "MASSA SAT", "PESO SAT", "PESO SSS",
+            "MASSA SSS", "SSS", "SUPERFICIE SECA",
+        ],
+        "exclude": ["IMERS", "AO AR"],
+    },
+    "mim": {
+        "exact": {
+            "IMERSO G", "PESO IMERSO G", "PESO IMERSO", "MASSA IMERSA", "MASSA IMERSA G",
+            "PESO SUBMERSO", "PESO SUBMERSO G", "MASSA SUBMERSA", "MASSA SUBMERSA G",
+            "IMERSO", "SUBMERSO", "MIM", "MIM G", "PESOS G IMERSO", "MASSAS G IMERSO",
+        },
+        "contains": ["IMERS", "SUBMERS"],
+        "exclude": [],
+    },
+    "produto": {
+        "exact": {
+            "PRODUTO", "CODIGO PROJETO", "COD PROJETO", "TRACO", "TRACO / PRODUTO",
+            "CODIGO TRACO", "MISTURA", "FAIXA GRANULOMETRICA",
+        },
+        "contains": ["CODIGO PROJ", "COD PROJ", "PRODUTO", "TRACO"],
+        "exclude": ["ESP", "ESPESS"],
+    },
+    "material": {
+        "exact": {
+            "MATERIAL", "PROJETO", "TIPO MATERIAL", "TIPO DE MATERIAL",
+            "TIPO MISTURA", "CAMADA", "REVESTIMENTO",
+        },
+        "contains": ["MATERIAL"],
+        "exclude": [],
+    },
+    "fator": {
+        "exact": {"FATOR DAP", "FATOR", "FATOR TEMP", "FATOR TEMPERATURA", "CORRECAO TEMP"},
+        "contains": ["FATOR DAP", "FATOR TEMP"],
+        "exclude": [],
+    },
+    "rice": {
+        "exact": {
+            "M RICE G/CM3", "M RICE", "RICE", "RICE G/CM3", "RICE KG/M3",
+            "GMM", "DMT", "DENSIDADE MAXIMA", "DENSIDADE MAXIMA G/CM3",
+            "MASSA ESPECIFICA MAXIMA",
+        },
+        "contains": ["RICE", "GMM", "DENSIDADE MAX", "DMT", "MASSA ESPECIFICA MAX"],
+        "exclude": [],
+    },
+    "turno": {
+        "exact": {"TURNO", "PERIODO"},
+        "contains": ["TURNO"],
+        "exclude": [],
+    },
+    "equipe": {
+        "exact": {"EQUIPE", "ENCARREGADO", "FRENTE", "TURMA"},
+        "contains": ["EQUIPE", "ENCARREGADO"],
+        "exclude": [],
+    },
+    "rg": {
+        "exact": {"NO RG", "N RG", "RG", "NUMERO RG", "NUM RG", "RELATORIO", "NO RELATORIO"},
+        "contains": ["NO RG", "NUM RG"],
+        "exclude": [],
+    },
+    "toneladas": {
+        "exact": {
+            "TONELADAS", "TON", "CBUQ T", "CBUQ TON",
+            "MASSA APLICADA", "TONELADA", "QTD TON",
+        },
+        "contains": ["TONELAD", "CBUQ T"],
+        "exclude": [],
+    },
+    "obra": {
+        "exact": {"OBRA", "RODOVIA", "TRECHO / OBRA", "LOCAL / OBRA"},
+        "contains": ["RODOVIA", "OBRA"],
+        "exclude": [],
+    },
+    "lacre": {
+        "exact": {"NO DO LACRE", "N DO LACRE", "NO LACRE", "LACRE", "NUMERO LACRE"},
+        "contains": ["LACRE"],
+        "exclude": [],
+    },
+}
+
+CAMPOS_CHAVE = {
+    "cp", "data_exec", "ms", "mss", "mim", "rice",
+    "espes", "estaca", "faixa", "pista", "produto",
+}
+
+
+# ==============================================================================
+# FUNÇÕES AUXILIARES DE CONVERSÃO, FORMATAÇÃO E JUNÇÃO DE LOTES
+# ==============================================================================
+
+def col_to_idx(col: str) -> int:
+    n = 0
+    for ch in col:
+        n = n * 26 + (ord(ch) - 64)
+    return n
+
+
+def col_from_ref(ref: str) -> str:
+    return re.match(r"([A-Z]+)", ref).group(1)
+
+
+def remover_acentos(texto: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", str(texto or ""))
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+def normalizar_cabecalho(texto) -> str:
+    if texto is None:
+        return ""
+    s = remover_acentos(str(texto).replace("\xa0", " ").replace("\n", " "))
+    s = s.upper().strip()
+    s = re.sub(r"[°ºª]", "O", s)
+    s = re.sub(r"[^A-Z0-9%/+]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def truncar_nome_arquivo(caminho: str, max_len: int = 20) -> str:
+    if not caminho:
+        return "Clique para escolher"
+    nome = os.path.basename(caminho)
+    if len(nome) <= max_len:
+        return nome
+    base, ext = os.path.splitext(nome)
+    corte = max(4, max_len - len(ext) - 1)
+    return f"{base[:corte]}…{ext}"
+
+
+def parse_num(v):
+    """Converte números em formatos BR/US, removendo unidades comuns e ignorando fórmulas/vazios."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        if math.isnan(v) or math.isinf(v):
+            return None
+        return float(v)
+    txt = str(v).strip()
+    if not txt or txt.startswith("=") or txt.upper() in ("-", "--", "N/A", "NA", "S/N", "NONE", "NULL"):
+        return None
+    txt = re.sub(
+        r"(?i)\s*(?:g/cm3|g/cm³|kg/m3|kg/m³|toneladas?|ton|cm|mm|g|t|%)\b\.?$", "", txt
+    ).strip()
+    txt = txt.replace(" ", "")
+    if "," in txt and "." in txt:
+        if txt.rfind(",") > txt.rfind("."):
+            txt = txt.replace(".", "").replace(",", ".")
+        else:
+            txt = txt.replace(",", "")
+    elif "," in txt:
+        txt = txt.replace(",", ".")
+    try:
+        return float(txt)
+    except ValueError:
+        m = re.search(r"-?\d+(?:\.\d+)?", txt)
+        return float(m.group(0)) if m else None
+
+
+def parse_cp_num(v) -> int | None:
+    """Extrai o número inteiro do CP (aceita 4896, '4896', 'CP 4896', 'CP-4896'; rejeita TOTAL/MÉDIA)."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        if math.isnan(v) or math.isinf(v):
+            return None
+        if float(v).is_integer() and int(v) > 0:
+            return int(v)
+        return None
+    txt = str(v).strip()
+    if not txt or txt.startswith("="):
+        return None
+    up = remover_acentos(txt).upper()
+    if any(p in up for p in ("TOTAL", "MEDIA", "SUBTOTAL", "RESUMO", "GERAL", "MIN", "MAX")):
+        return None
+    if re.fullmatch(r"\d+(?:[.,]0+)?", up):
+        val = int(float(up.replace(",", ".")))
+        return val if val > 0 else None
+    m = re.fullmatch(r"(?:CP|N[Oº°]?|AM(?:OSTRA)?|#)?[\s\-_.:]*0*(\d+)", up)
+    if m:
+        val = int(m.group(1))
+        return val if val > 0 else None
+    return None
+
+
+def parse_date(v) -> date | None:
+    """Aceita datetime, date, serial numérico do Excel e múltiplos formatos de texto."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    if isinstance(v, (int, float)):
+        if 20000 <= v <= 80000:
+            return EXCEL_EPOCH + timedelta(days=int(round(v)))
+        return None
+    texto = str(v).strip()
+    if not texto or texto.startswith("=") or texto in ("-", "--"):
+        return None
+    texto_data = texto.split(" ")[0].strip()
+    for fmt in (
+        "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d.%m.%Y",
+        "%Y/%m/%d", "%d/%m/%y", "%d-%m-%y",
+    ):
+        try:
+            return datetime.strptime(texto_data, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def excel_weeknum(d: date) -> int:
+    jan1 = date(d.year, 1, 1)
+    jan1_dow = (jan1.weekday() + 1) % 7
+    return ((d - jan1).days + jan1_dow) // 7 + 1
+
+
+def parse_estaca(v) -> int | None:
+    """Aceita '225+970', 'KM 225+970', 225.97, '225,97', '225.970', 225970."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        if math.isnan(v) or math.isinf(v) or v < 0:
+            return None
+        return int(round(v * 1000)) if v < 1000 else int(round(v))
+    txt = str(v).strip()
+    if not txt or txt.startswith("=") or txt in ("-", "--"):
+        return None
+    txt_clean = re.sub(r"(?i)^(?:KM|EST\.?|ESTACA)\s*", "", txt).strip()
+    if "+" in txt_clean:
+        partes = txt_clean.split("+")
+        if len(partes) == 2:
+            km = parse_num(partes[0])
+            metros = parse_num(partes[1])
+            if km is not None and metros is not None and km >= 0 and metros >= 0:
+                return int(round(km * 1000 + metros))
+    txt_norm = txt_clean.replace(" ", "")
+    n = parse_num(txt_norm)
+    if n is None or n < 0:
+        return None
+    if ("," in txt_norm or "." in txt_norm) and n < 1000:
+        return int(round(n * 1000))
+    return int(round(n))
+
+
+def parse_estaca_usuario(texto: str):
+    """Aceita formatos como '214+540', '214,54', '214.540', '214540' ou vazio."""
+    txt = str(texto or "").strip()
+    if not txt:
+        return None
+    res = parse_estaca(txt)
+    if res is None:
+        raise ValueError(f"Estaca inválida: {texto!r}")
+    return res
+
+
+def formatar_estaca_exibicao(valor) -> str:
+    if valor is None:
+        return ""
+    v = int(valor)
+    return f"{v // 1000:03d}+{v % 1000:03d}"
+
+
+def parse_rg_usuario(texto: str):
+    txt = str(texto or "").strip()
+    if not txt:
+        return None
+    if not txt.isdigit():
+        raise ValueError(f"Nº RG deve ser um número inteiro: {texto!r}")
+    return int(txt)
+
+
+def parse_toneladas_usuario(texto: str):
+    """Aceita formatos como '411,12', '1.124,78', '411.12', '0' ou vazio."""
+    txt = str(texto or "").strip()
+    if not txt:
+        return None
+    txt = re.sub(r"(?i)\s*(?:toneladas?|ton|t)\b", "", txt).strip()
+    txt = txt.replace(" ", "")
+    if not txt:
+        return None
+
+    if "," in txt and "." in txt:
+        if txt.rfind(",") > txt.rfind("."):
+            txt = txt.replace(".", "").replace(",", ".")
+        else:
+            txt = txt.replace(",", "")
+    elif "," in txt:
+        txt = txt.replace(",", ".")
+
+    try:
+        val = float(txt)
+    except ValueError:
+        raise ValueError(f"Toneladas inválidas: {texto!r}")
+
+    if val < 0:
+        raise ValueError(f"Toneladas não podem ser negativas: {texto!r}")
+    if val == 0:
+        return 0
+    return round(val, 3)
+
+
+def formatar_toneladas_exibicao(valor) -> str:
+    if valor is None:
+        return ""
+    if valor == 0:
+        return "0"
+    if float(valor).is_integer():
+        return str(int(valor))
+    txt = f"{float(valor):.3f}".rstrip("0").rstrip(".")
+    return txt.replace(".", ",")
+
+
+def formatar_faixa_cps(cps: list) -> str:
+    """Agrupa CPs em intervalos legíveis (ex.: '4655–4656, 4718–4722')."""
+    if not cps:
+        return ""
+    ordenados = sorted(set(cps))
+    grupos = []
+    ini = fim = ordenados[0]
+    for cp in ordenados[1:]:
+        if cp == fim + 1:
+            fim = cp
+        else:
+            grupos.append(f"{ini}–{fim}" if ini != fim else f"{ini}")
+            ini = fim = cp
+    grupos.append(f"{ini}–{fim}" if ini != fim else f"{ini}")
+    return ", ".join(grupos)
+
+
+def formatar_data_lote(lote: dict) -> str:
+    datas = lote.get("datas_exec") or [lote["data_exec"]]
+    unicas = sorted(set(datas))
+    if len(unicas) == 1:
+        return unicas[0].strftime("%d/%m/%Y")
+    return f"{unicas[0].strftime('%d/%m')} → {unicas[-1].strftime('%d/%m')}"
+
+
+def resumir_campo_misto(valores: list, max_itens: int = 2) -> str:
+    unicos = []
+    for v in valores:
+        s = str(v).strip()
+        if s and s not in unicos:
+            unicos.append(s)
+    if not unicos:
+        return ""
+    if len(unicos) <= max_itens:
+        return " + ".join(unicos)
+    return f"MISTO ({len(unicos)})"
+
+
+def aplicar_estacas_lote(lote: dict) -> None:
+    """Calcula est_inicial (1º CP) e est_final (último CP) a partir das estacas por CP."""
+    mapa_est = lote.get("estacas_por_cp") or {}
+    cps = lote.get("cps") or []
+    if not mapa_est or not cps:
+        return
+    est_ini = next((mapa_est[c][0] for c in cps if c in mapa_est and mapa_est[c][0] is not None), None)
+    est_fim = next((mapa_est[c][1] for c in reversed(cps) if c in mapa_est and mapa_est[c][1] is not None), None)
+    if est_ini is not None:
+        lote["est_inicial"] = est_ini
+    if est_fim is not None:
+        lote["est_final"] = est_fim
+
+
+def juntar_lotes(lista_lotes: list) -> dict:
+    """Une 2 ou mais lotes em um único lote consolidado para receberem o mesmo Nº RG."""
+    origens = []
+    for lt in lista_lotes:
+        if lt.get("eh_juncao") and lt.get("origem_lotes"):
+            origens.extend(lt["origem_lotes"])
+        else:
+            origens.append(dict(lt))
+
+    origens.sort(key=lambda l: (l["data_exec"], l["cps"][0]))
+
+    cps_todos = sorted({cp for lt in origens for cp in lt["cps"]})
+    datas_todas = sorted({lt["data_exec"] for lt in origens})
+    pistas = [lt["pista"] for lt in origens]
+    faixas = [lt["faixa"] for lt in origens]
+    tracos = [lt["traco"] for lt in origens]
+
+    estacas_por_cp = {}
+    for lt in origens:
+        estacas_por_cp.update(lt.get("estacas_por_cp") or {})
+
+    tons_validas = [lt["toneladas"] for lt in lista_lotes if lt.get("toneladas") is not None]
+    ton_soma = round(sum(tons_validas), 3) if tons_validas else None
+    if ton_soma == 0:
+        ton_soma = 0
+
+    primeiro_com = lambda campo: next(
+        (lt[campo] for lt in lista_lotes if lt.get(campo) not in (None, "")), None
+    )
+    ultimo_com = lambda campo: next(
+        (lt[campo] for lt in reversed(lista_lotes) if lt.get(campo) not in (None, "")), None
+    )
+
+    return {
+        "_chave": ("JUNCAO", tuple(cps_todos)),
+        "cps": cps_todos,
+        "data_exec": datas_todas[0],
+        "datas_exec": datas_todas,
+        "pista": resumir_campo_misto(pistas, max_itens=2),
+        "faixa": resumir_campo_misto(faixas, max_itens=2),
+        "traco": resumir_campo_misto(tracos, max_itens=1)
+        if len(set(tracos)) > 1
+        else tracos[0],
+        "est_inicial": primeiro_com("est_inicial"),
+        "est_final": ultimo_com("est_final"),
+        "rg": primeiro_com("rg"),
+        "turno": primeiro_com("turno") or "",
+        "equipe": primeiro_com("equipe") or "",
+        "toneladas": ton_soma,
+        "eh_juncao": True,
+        "origem_lotes": origens,
+        "estacas_por_cp": estacas_por_cp,
+        "marcado": any(lt.get("marcado") for lt in lista_lotes),
+    }
+
+
+def parse_rice(v) -> float | None:
+    if v is None:
+        return None
+    if isinstance(v, str):
+        txt = v.strip().replace(" ", "")
+        if re.fullmatch(r"\d\.\d{3}", txt):
+            n = float(txt)
+        else:
+            n = parse_num(txt)
+    else:
+        n = parse_num(v)
+    if n is None or n <= 0:
+        return None
+    return round(n / 1000.0, 4) if n > 100 else round(n, 4)
+
+
+def round_half_up(v: float) -> int:
+    return int(Decimal(str(v)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def format_num(v) -> str:
+    if isinstance(v, int):
+        return str(v)
+    return f"{v:.15g}"
+
+
+def extrair_rodovia(texto) -> str:
+    txt = str(texto or "").strip().upper()
+    if not txt:
+        return RODOVIA_PADRAO
+    m = re.search(r"\b(SP|BR|MG|PR|RJ|SC|RS|BA|GO|MS|MT|ES)\s*[-/]?\s*(\d{2,4})\b", txt)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    return RODOVIA_PADRAO
+
+
+def map_pista(pista_raw) -> str:
+    txt = remover_acentos(str(pista_raw or "")).upper().strip()
+    txt = re.sub(r"^(?:PISTA|SENTIDO|LADO)\s+", "", txt).strip()
+    mapa_sigla = {
+        "L": "LESTE",
+        "O": "OESTE",
+        "N": "NORTE",
+        "S": "SUL",
+        "INT": "INTERNA",
+        "EXT": "EXTERNA",
+    }
+    return mapa_sigla.get(txt, txt)
+
+
+def map_faixa(faixa_raw):
+    if isinstance(faixa_raw, (int, float)) and not isinstance(faixa_raw, bool):
+        if float(faixa_raw).is_integer() and int(faixa_raw) > 0:
+            return int(faixa_raw)
+    txt_orig = str(faixa_raw or "").strip().upper()
+    if not txt_orig:
+        return ""
+    if txt_orig in FAIXA_MAP:
+        return FAIXA_MAP[txt_orig]
+
+    norm = remover_acentos(txt_orig)
+    norm = re.sub(r"[.\-_/]+", " ", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()
+
+    if norm in ("AC", "ACOST", "ACOSTAMENTO") or norm.startswith("ACOST"):
+        return "AC"
+    if "SEGURANCA" in norm or norm in ("FX SEG", "FAIXA SEG", "SEG"):
+        return "FX. SEGURANÇA"
+    if "CABINE" in norm or norm == "AVI" or "PEDAGIO" in norm:
+        return "AVI"
+    m = re.fullmatch(r"(?:FAIXA|FX|F)?\s*0*(\d+)", norm)
+    if m:
+        return int(m.group(1))
+    return txt_orig
+
+
+def map_produto(prod_raw, material_raw="", extras_raw=""):
+    """Reconhece código em qualquer posição (ex.: '804', 'NEOVIA889', '818 - GAP').
+    No projeto 16-19, aceita somente os códigos 804 e 889 (nunca gera 002)."""
+    txt_prod = str(prod_raw or "").strip()
+    txt_mat = str(material_raw or "").strip()
+    txt_ext = str(extras_raw or "").strip()
+    combinado = " ".join(p for p in (txt_prod, txt_mat, txt_ext) if p).strip()
+    if not combinado:
+        return "NÃO INFORMADO", "NÃO INFORMADO"
+
+    # Reconhece códigos conhecidos mesmo colados em letras/símbolos (ex.: NEOVIA804, 16-19_889)
+    for cod in re.findall(r"(?<!\d)(\d{3,4})(?!\d)", combinado):
+        if cod in PRODUTO_MAP:
+            return PRODUTO_MAP[cod]
+
+    upper = remover_acentos(combinado).upper()
+
+    # Para 16-19, somente 804 e 889 existem — nunca inventar '16-19: NEOVIA-002'
+    if "16-19" in upper or "16/19" in upper or "16 19" in upper:
+        return "16-19MM", "16-19MM"
+
+    # Ignora números iniciados com 0 (ex.: 001, 002) no fallback de outros materiais
+    m_cod = re.search(r"(?<!\d)([1-9]\d{2,3})(?!\d)", combinado)
+    cod = m_cod.group(1) if m_cod else "NOVO"
+    fab = "SANSON" if "SANSON" in upper else "NEOVIA"
+
+    if "GAP" in upper:
+        return f"GAP: {fab}-{cod}", "GAP GRADED"
+    if "BN25" in upper or "BN 25" in upper or "BN-25" in upper:
+        return f"BN-25-{fab}-{cod}", "BN-25 MM"
+    if "SMA" in upper:
+        return f"SMA: {fab}-{cod}", "SMA"
+
+    traco_fb = txt_prod.upper() if txt_prod else txt_mat.upper()
+    proj_fb = txt_mat.upper() if txt_mat else traco_fb
+    return traco_fb, proj_fb
+
+
+def dividir_lote_se_exceder(lote: dict, max_cps: int = MAX_CPS_POR_LOTE) -> list:
+    cps = lote["cps"]
+    total = len(cps)
+    if total <= max_cps:
+        return [lote]
+
+    num_partes = math.ceil(total / max_cps)
+    base, resto = divmod(total, num_partes)
+    est_map = lote.get("estacas_por_cp") or {}
+
+    sublotes = []
+    inicio = 0
+    for i in range(num_partes):
+        tam = base + (1 if i < resto else 0)
+        sub_cps = cps[inicio : inicio + tam]
+        sub = dict(lote)
+        sub["cps"] = sub_cps
+        sub["rg"] = None
+        sub["toneladas"] = None
+        sub["eh_juncao"] = False
+        sub["marcado"] = bool(lote.get("marcado", False))
+        sub.pop("origem_lotes", None)
+        sub["estacas_por_cp"] = {c: est_map[c] for c in sub_cps if c in est_map}
+        aplicar_estacas_lote(sub)
+        sublotes.append(sub)
+        inicio += tam
+    return sublotes
+
+
+def carregar_preferencias(caminho_prefs: str = ARQ_PREFS) -> dict:
+    padrao = {
+        "caminho_planilha": "",
+        "caminho_saida": "",
+        "ultima_pasta_vazios": "",
+        "est_inicial": "",
+        "est_final": "",
+        "rg": "",
+        "turno": "",
+        "equipe": "",
+        "toneladas": "",
+        "modo_salvamento": "copia",
+        "replicar_dia": True,
+        "backup_auto": False,
+    }
+    alvo = caminho_prefs
+    if not os.path.isfile(alvo):
+        legado = _obter_caminho_prefs_legado()
+        if os.path.isfile(legado):
+            alvo = legado
+        else:
+            return padrao
+    try:
+        with open(alvo, "r", encoding="utf-8") as f:
+            dados = json.load(f)
+        if isinstance(dados, dict):
+            padrao.update({k: dados[k] for k in padrao if k in dados})
+    except Exception:
+        pass
+    return padrao
+
+
+def salvar_preferencias(dados: dict, caminho_prefs: str = ARQ_PREFS) -> None:
+    try:
+        os.makedirs(os.path.dirname(caminho_prefs), exist_ok=True)
+        with open(caminho_prefs, "w", encoding="utf-8") as f:
+            json.dump(dados, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+# ==============================================================================
+# LEITOR UNIVERSAL DE PLANILHAS DE CPs (MÚLTIPLOS FORMATOS) E INSPEÇÃO XML
+# ==============================================================================
+
+def localizar_xml_aba(zin: zipfile.ZipFile, nome_aba: str) -> str:
+    wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
+    rels_root = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+    rid_to_target = {rel.attrib["Id"]: rel.attrib["Target"] for rel in rels_root}
+    ns = {"m": NS_MAIN}
+    for sh in wb_root.findall(".//m:sheet", ns):
+        if sh.attrib.get("name") == nome_aba:
+            rid = sh.attrib[f"{{{NS_REL}}}id"]
+            target = rid_to_target[rid].lstrip("/")
+            return target if target.startswith("xl/") else f"xl/{target}"
+    raise ValueError(f"Aba '{nome_aba}' não encontrada na planilha.")
+
+
+def _pontuar_celula_campo(norm_txt: str, campo: str) -> int:
+    if not norm_txt:
+        return 0
+    regra = REGRAS_COLUNAS[campo]
+    if norm_txt in regra["exact"]:
+        return 100
+    for exc in regra["exclude"]:
+        if exc in norm_txt:
+            return 0
+    for pat in regra["contains"]:
+        if pat in norm_txt:
+            return 70
+    return 0
+
+
+def _mapear_linha_cabecalho(row_vals: list) -> tuple[dict, int]:
+    candidatos = []
+    for col_i, val in enumerate(row_vals):
+        norm = normalizar_cabecalho(val)
+        if not norm:
+            continue
+        for campo in REGRAS_COLUNAS:
+            sc = _pontuar_celula_campo(norm, campo)
+            if sc > 0:
+                candidatos.append((sc, campo, col_i))
+
+    candidatos.sort(key=lambda x: (-x[0], x[2]))
+    mapa = {}
+    cols_usadas = set()
+    for sc, campo, col_i in candidatos:
+        if campo not in mapa and col_i not in cols_usadas:
+            mapa[campo] = col_i
+            cols_usadas.add(col_i)
+
+    chaves_hit = len(set(mapa.keys()) & CAMPOS_CHAVE)
+    score_total = chaves_hit * 100 + len(mapa) * 10
+    if "cp" in mapa:
+        score_total += 200
+    if {"ms", "mss", "mim"}.issubset(mapa.keys()):
+        score_total += 250
+    return mapa, score_total
+
+
+def _combinar_duas_linhas_cabecalho(row_sup: list, row_inf: list) -> list:
+    """Combina cabeçalhos mesclados de 2 linhas (ex.: linha superior 'PESOS (g)', inferior 'AO AR')."""
+    nao_vazios_sup = [v for v in row_sup if v is not None and str(v).strip() != ""]
+    if len(nao_vazios_sup) < 2:
+        return row_inf
+    tam = max(len(row_sup), len(row_inf))
+    combinada = []
+    ultimo_sup = ""
+    for i in range(tam):
+        v_sup = row_sup[i] if i < len(row_sup) else None
+        v_inf = row_inf[i] if i < len(row_inf) else None
+        if v_sup is not None and str(v_sup).strip() != "":
+            ultimo_sup = str(v_sup).strip()
+        s_inf = str(v_inf).strip() if v_inf is not None else ""
+        if s_inf and ultimo_sup and s_inf.upper() != ultimo_sup.upper():
+            combinada.append(f"{ultimo_sup} {s_inf}")
+        elif s_inf:
+            combinada.append(s_inf)
+        else:
+            combinada.append(v_sup)
+    return combinada
+
+
+def _ler_abas_planilha(caminho: str) -> list[tuple[str, list[list]]]:
+    ext = os.path.splitext(caminho)[1].lower()
+    if ext == ".csv":
+        for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+            try:
+                with open(caminho, "r", encoding=enc, newline="") as f:
+                    amostra = f.read(4096)
+                    f.seek(0)
+                    delim = ";" if amostra.count(";") >= amostra.count(",") else ","
+                    if amostra.count("\t") > max(amostra.count(";"), amostra.count(",")):
+                        delim = "\t"
+                    linhas = list(csv.reader(f, delimiter=delim))
+                    return [("CSV", linhas)]
+            except UnicodeDecodeError:
+                continue
+        raise ValueError("Não foi possível decodificar o arquivo CSV.")
+
+    if ext == ".xls":
+        try:
+            import xlrd
+        except ImportError:
+            raise ValueError(
+                "Arquivo .xls legado detectado. Salve como .xlsx ou .csv (ou instale 'xlrd')."
+            )
+        wb_xls = xlrd.open_workbook(caminho)
+        abas = []
+        for sh in wb_xls.sheets():
+            linhas = [sh.row_values(r) for r in range(sh.nrows)]
+            abas.append((sh.name, linhas))
+        return abas
+
+    wb = openpyxl.load_workbook(caminho, data_only=True, read_only=True)
+    abas = []
+    try:
+        for nome in wb.sheetnames:
+            ws = wb[nome]
+            linhas = [list(r) for r in ws.iter_rows(values_only=True)]
+            abas.append((nome, linhas))
+    finally:
+        wb.close()
+    return abas
+
+
+def carregar_vazios(caminho_vazios: str):
+    """
+    Lê automaticamente planilhas de CPs em múltiplos formatos:
+    - VAZIOS CP tradicional (cabeçalho na linha 1)
+    - Extração de Corpos de Prova Consolidado (títulos mesclados + cabeçalho em qualquer linha)
+    - Planilhas com múltiplas abas, cabeçalho de 2 linhas, CSV, etc.
+    """
+    abas = _ler_abas_planilha(caminho_vazios)
+    melhor = None
+
+    for nome_aba, linhas in abas:
+        limite = min(len(linhas), 35)
+        for idx_r in range(limite):
+            row_cur = linhas[idx_r]
+            mapa_s, score_s = _mapear_linha_cabecalho(row_cur)
+            if "cp" in mapa_s and score_s >= 400:
+                if melhor is None or score_s > melhor[0]:
+                    melhor = (score_s, nome_aba, idx_r, mapa_s, row_cur, linhas)
+
+            if idx_r > 0:
+                comb = _combinar_duas_linhas_cabecalho(linhas[idx_r - 1], row_cur)
+                mapa_c, score_c = _mapear_linha_cabecalho(comb)
+                if "cp" in mapa_c and score_c >= 400 and score_c > score_s + 50:
+                    if melhor is None or score_c > melhor[0]:
+                        melhor = (score_c, nome_aba, idx_r, mapa_c, comb, linhas)
+
+    if melhor is None:
+        raise ValueError(
+            "Não foi possível identificar automaticamente o cabeçalho da planilha de CPs.\n"
+            "Verifique se o arquivo possui colunas como Nº CP/NÚMERO, Data, Pesos (Ao ar/SSS/Imerso) e RICE."
+        )
+
+    _, nome_aba, idx_header, mapa, cabecalho_efetivo, linhas = melhor
+
+    def _cab_eh_mm(campo: str) -> bool:
+        idx_c = mapa.get(campo)
+        if idx_c is None or idx_c >= len(cabecalho_efetivo):
+            return False
+        norm = normalizar_cabecalho(cabecalho_efetivo[idx_c])
+        return " MM" in f" {norm} " and " CM" not in f" {norm} "
+
+    espes_em_mm = _cab_eh_mm("espes")
+    espes_proj_em_mm = _cab_eh_mm("espes_proj")
+
+    rodovia_cabecalho = RODOVIA_PADRAO
+    for idx_top in range(idx_header):
+        for val in linhas[idx_top]:
+            if val:
+                m_rod = re.search(
+                    r"\b(SP|BR|MG|PR|RJ|SC|RS|BA|GO|MS|MT|ES)\s*[-/]?\s*(\d{2,4})\b",
+                    str(val).upper(),
+                )
+                if m_rod:
+                    rodovia_cabecalho = f"{m_rod.group(1)}-{m_rod.group(2)}"
+                    break
+
+    cols_extras_proj = []
+    for idx_c, cab_val in enumerate(cabecalho_efetivo):
+        if idx_c in (mapa.get("produto"), mapa.get("material")):
+            continue
+        norm_c = normalizar_cabecalho(cab_val)
+        if (
+            _pontuar_celula_campo(norm_c, "produto") > 0
+            or _pontuar_celula_campo(norm_c, "material") > 0
+        ):
+            cols_extras_proj.append(idx_c)
+
+    cod_16_19_cabecalho = ""
+    for idx_top in range(idx_header):
+        for val in linhas[idx_top]:
+            if val:
+                for c_top in re.findall(r"(?<!\d)(\d{3,4})(?!\d)", str(val)):
+                    if c_top in CODIGOS_16_19_VALIDOS:
+                        cod_16_19_cabecalho = c_top
+                        break
+            if cod_16_19_cabecalho:
+                break
+        if cod_16_19_cabecalho:
+            break
+
+    def pegar(row, campo):
+        idx_c = mapa.get(campo)
+        if idx_c is None or idx_c >= len(row):
+            return None
+        return row[idx_c]
+
+    registros = {}
+    duplicados = []
+    avisos = []
+    extras_auto = set()
+
+    for num_linha_ex, row in enumerate(linhas[idx_header + 1 :], start=idx_header + 2):
+        if not any(v is not None and str(v).strip() != "" for v in row):
+            continue
+
+        cp_int = parse_cp_num(pegar(row, "cp"))
+        if cp_int is None:
+            continue
+
+        if cp_int in registros:
+            duplicados.append(cp_int)
+            continue
+
+        d_exec = parse_date(pegar(row, "data_exec"))
+        d_extr = parse_date(pegar(row, "data_extr"))
+        d_prot = parse_date(pegar(row, "data_prot"))
+
+        if d_exec is None:
+            d_exec = d_extr or d_prot
+        if d_extr is None:
+            d_extr = d_exec or d_prot
+        if d_prot is None:
+            d_prot = d_extr or d_exec
+
+        if d_exec is None:
+            avisos.append(f"Linha {num_linha_ex} (CP {cp_int}): data ausente/inválida — ignorado.")
+            continue
+
+        pista = map_pista(pegar(row, "pista"))
+        faixa = map_faixa(pegar(row, "faixa"))
+        estaca = parse_estaca(pegar(row, "estaca"))
+        est_ini = parse_estaca(pegar(row, "estaca_ini"))
+        est_fim = parse_estaca(pegar(row, "estaca_fim"))
+        if estaca is None and est_ini is not None:
+            estaca = est_ini
+
+        pos = str(pegar(row, "posicao") or "").strip().upper()
+        extras_proj_vals = [
+            str(row[ic]).strip()
+            for ic in cols_extras_proj
+            if ic < len(row) and row[ic] is not None and str(row[ic]).strip() != ""
+        ]
+        traco, projeto = map_produto(
+            pegar(row, "produto"),
+            pegar(row, "material"),
+            " ".join(extras_proj_vals),
+        )
+        if traco == "16-19MM" and cod_16_19_cabecalho:
+            traco, projeto = PRODUTO_MAP[cod_16_19_cabecalho]
+        elif traco == "16-19MM":
+            avisos.append(
+                f"CP {cp_int}: projeto 16-19 sem código 804 ou 889 identificado na origem."
+            )
+
+        obra_raw = pegar(row, "obra")
+        rodovia = extrair_rodovia(obra_raw) if obra_raw else rodovia_cabecalho
+
+        espes = parse_num(pegar(row, "espes"))
+        if espes is not None and espes_em_mm and espes >= 15:
+            espes = round(espes / 10.0, 2)
+
+        espes_proj_arq = parse_num(pegar(row, "espes_proj"))
+        if espes_proj_arq is not None and espes_proj_em_mm and espes_proj_arq >= 15:
+            espes_proj_arq = round(espes_proj_arq / 10.0, 2)
+
+        if espes_proj_arq is not None and espes_proj_arq > 0:
+            espes_proj = int(espes_proj_arq) if float(espes_proj_arq).is_integer() else espes_proj_arq
+            extras_auto.add("Esp. Projeto")
+        elif "818" in traco:
+            espes_proj = 3
+        elif espes is not None:
+            espes_proj = round_half_up(espes)
+        else:
+            espes_proj = None
+
+        rice = parse_rice(pegar(row, "rice"))
+        ms = parse_num(pegar(row, "ms"))
+        mss = parse_num(pegar(row, "mss"))
+        mim = parse_num(pegar(row, "mim"))
+        fator_raw = parse_num(pegar(row, "fator"))
+        fator = fator_raw if (fator_raw is not None and fator_raw > 0) else FATOR_TEMPERATURA_PADRAO
+
+        turno = str(pegar(row, "turno") or "").strip().upper()
+        equipe = str(pegar(row, "equipe") or "").strip().upper()
+        lacre = str(pegar(row, "lacre") or "").strip()
+        rg_val = parse_cp_num(pegar(row, "rg"))
+        ton_val = parse_num(pegar(row, "toneladas"))
+
+        if est_ini is not None or est_fim is not None:
+            extras_auto.add("Est. Ini/Fim")
+        if turno:
+            extras_auto.add("Turno")
+        if equipe:
+            extras_auto.add("Equipe")
+        if rg_val is not None:
+            extras_auto.add("Nº RG")
+        if ton_val is not None:
+            extras_auto.add("Toneladas")
+
+        values = {
+            "B": (d_exec - EXCEL_EPOCH).days,
+            "C": (d_extr - EXCEL_EPOCH).days,
+            "D": (d_prot - EXCEL_EPOCH).days,
+            "F": pista,
+            "G": faixa,
+            "I": pos,
+            "Y": rodovia,
+            "AE": traco,
+            "AF": projeto,
+        }
+        if estaca is not None:
+            values["H"] = estaca
+        if espes is not None:
+            values["J"] = espes
+            values["AB"] = espes
+        else:
+            avisos.append(f"CP {cp_int}: espessura (ESP. CP) em branco — gravado sem col. J/AB/L/BF/BG.")
+        if espes_proj is not None:
+            values["K"] = espes_proj
+        if rice is not None:
+            values["M"] = rice
+
+        wn = excel_weeknum(d_extr)
+        calc = {
+            "BB": ("num", wn),
+            "BE": ("num", wn),
+        }
+
+        if espes is not None and espes_proj is not None and espes_proj > 0:
+            rel_ab = espes / espes_proj
+            bg_val = -(1.0 - (espes / espes_proj))
+            bf_val = 1 if (bg_val < -0.05 or bg_val > 0.05) else 0
+            calc["L"] = ("num", rel_ab)
+            calc["BF"] = ("num", bf_val)
+            calc["BG"] = ("num", bg_val)
+
+        if ms is not None and mss is not None and mim is not None:
+            vol = mss - mim
+            if vol <= 0:
+                avisos.append(
+                    f"CP {cp_int}: volume inválido (SSS={mss} - Imerso={mim} = {vol}) — massas ignoradas."
+                )
+            else:
+                gmb = (ms / vol) * fator
+                values["N"] = ms
+                values["O"] = mss
+                values["P"] = mim
+                values["AQ"] = ms
+                values["AR"] = mss
+                values["AS"] = mim
+                values["AT"] = vol
+                values["AU"] = gmb
+                calc["Q"] = ("num", vol)
+                calc["R"] = ("num", gmb)
+                if rice is not None and rice > 0:
+                    vv = 1.0 - (gmb / rice)
+                    values["AV"] = vv
+                    calc["S"] = ("num", vv)
+        else:
+            avisos.append(f"CP {cp_int}: pesos (ao ar/SSS/imerso) incompletos — vazios omitidos.")
+
+        registros[cp_int] = {
+            "meta": {
+                "cp": cp_int,
+                "data_exec": d_exec,
+                "data_extr": d_extr,
+                "pista": pista,
+                "faixa": faixa,
+                "traco": traco,
+                "projeto": projeto,
+                "estaca": estaca,
+                "est_inicial": est_ini,
+                "est_final": est_fim,
+                "turno": turno,
+                "equipe": equipe,
+                "rg": rg_val,
+                "toneladas": ton_val,
+                "lacre": lacre,
+                "rodovia": rodovia,
+            },
+            "values": values,
+            "calc": calc,
+        }
+
+    meta_leitura = {
+        "aba": nome_aba,
+        "linha_cabecalho": idx_header + 1,
+        "colunas_mapeadas": sorted(mapa.keys()),
+        "extras_auto": sorted(extras_auto),
+        "avisos": avisos,
+    }
+    return registros, duplicados, meta_leitura
+
+
+def inspecionar_lotes_pendentes(caminho_planilha: str, caminho_vazios: str) -> dict:
+    vazios_by_cp, duplicados, meta_leitura = carregar_vazios(caminho_vazios)
+    alvo_cps = set(vazios_by_cp.keys())
+
+    cps_vazios_na_planilha = set()
+    cps_ja_preenchidos = set()
+    equipes_encontradas = set(EQUIPES_PADRAO)
+    turnos_encontrados = set(TURNOS_PADRAO)
+    ultimo_rg = 0
+
+    for reg in vazios_by_cp.values():
+        m = reg["meta"]
+        if m.get("turno"):
+            turnos_encontrados.add(m["turno"])
+        if m.get("equipe"):
+            equipes_encontradas.add(m["equipe"])
+
+    with zipfile.ZipFile(caminho_planilha, "r") as zin:
+        dados_path = localizar_xml_aba(zin, "DADOS")
+        sheet_xml = zin.read(dados_path).decode("utf-8")
+        ns = {"m": NS_MAIN}
+        if "xl/sharedStrings.xml" in zin.namelist():
+            ss_root = ET.fromstring(zin.read("xl/sharedStrings.xml"))
+            ss_list = [
+                "".join(t.text or "" for t in si.findall(".//m:t", ns))
+                for si in ss_root.findall("m:si", ns)
+            ]
+        else:
+            ss_list = []
+
+    row_re = re.compile(r'<row\b[^>]*\br="(\d+)"[^>]*>.*?</row>', re.S)
+    cell_a_re = re.compile(r'<c\b[^>]*\br="A\d+"[^>]*><v>(\d+)</v></c>')
+    cell_b_re = re.compile(r'<c\b[^>]*\br="B\d+"[^>]*>(?:<v>|<is>)')
+    cell_w_re = re.compile(r'<c\b[^>]*\br="W\d+"[^>]*><v>(\d+(?:\.0+)?)</v></c>')
+    cell_z_re = re.compile(r'<c\b[^>]*\br="Z\d+"[^>]*\bt="s"[^>]*><v>(\d+)</v></c>')
+    cell_aa_re = re.compile(r'<c\b[^>]*\br="AA\d+"[^>]*\bt="s"[^>]*><v>(\d+)</v></c>')
+
+    for m in row_re.finditer(sheet_xml):
+        r_num = int(m.group(1))
+        if r_num == 1:
+            continue
+        r_xml = m.group(0)
+        has_b = bool(cell_b_re.search(r_xml))
+
+        if has_b:
+            mw = cell_w_re.search(r_xml)
+            if mw:
+                rg = int(float(mw.group(1)))
+                if rg > ultimo_rg:
+                    ultimo_rg = rg
+            mz = cell_z_re.search(r_xml)
+            if mz and int(mz.group(1)) < len(ss_list):
+                val = ss_list[int(mz.group(1))].strip().upper()
+                if val and val != "-":
+                    turnos_encontrados.add(val)
+            maa = cell_aa_re.search(r_xml)
+            if maa and int(maa.group(1)) < len(ss_list):
+                val = ss_list[int(maa.group(1))].strip().upper()
+                if val and val != "-":
+                    equipes_encontradas.add(val)
+
+        ma = cell_a_re.search(r_xml)
+        if ma:
+            cp_int = int(ma.group(1))
+            if cp_int in alvo_cps:
+                if has_b:
+                    cps_ja_preenchidos.add(cp_int)
+                else:
+                    cps_vazios_na_planilha.add(cp_int)
+
+    lotes_brutos = []
+    lote_atual = None
+    for cp_int in sorted(cps_vazios_na_planilha):
+        meta = vazios_by_cp[cp_int]["meta"]
+        chave = (
+            meta["data_exec"],
+            meta["pista"],
+            str(meta["faixa"]),
+            meta["traco"],
+            meta.get("lacre", ""),
+        )
+        if lote_atual is None or lote_atual["_chave"] != chave:
+            lote_atual = {
+                "_chave": chave,
+                "cps": [cp_int],
+                "data_exec": meta["data_exec"],
+                "datas_exec": [meta["data_exec"]],
+                "pista": meta["pista"],
+                "faixa": meta["faixa"],
+                "traco": meta["traco"],
+                "est_inicial": meta.get("est_inicial"),
+                "est_final": meta.get("est_final"),
+                "rg": meta.get("rg"),
+                "turno": meta.get("turno", ""),
+                "equipe": meta.get("equipe", ""),
+                "toneladas": meta.get("toneladas"),
+                "eh_juncao": False,
+                "marcado": False,
+                "estacas_por_cp": {
+                    cp_int: (meta.get("est_inicial"), meta.get("est_final"))
+                },
+            }
+            lotes_brutos.append(lote_atual)
+        else:
+            lote_atual["cps"].append(cp_int)
+            lote_atual["estacas_por_cp"][cp_int] = (
+                meta.get("est_inicial"),
+                meta.get("est_final"),
+            )
+            if not lote_atual["turno"] and meta.get("turno"):
+                lote_atual["turno"] = meta["turno"]
+            if not lote_atual["equipe"] and meta.get("equipe"):
+                lote_atual["equipe"] = meta["equipe"]
+            if lote_atual["rg"] is None and meta.get("rg") is not None:
+                lote_atual["rg"] = meta["rg"]
+            if meta.get("toneladas") is not None:
+                lote_atual["toneladas"] = meta["toneladas"]
+
+    for lote in lotes_brutos:
+        aplicar_estacas_lote(lote)
+
+    lotes = []
+    for lote in lotes_brutos:
+        lotes.extend(dividir_lote_se_exceder(lote, MAX_CPS_POR_LOTE))
+
+    lotes.sort(key=lambda l: (l["data_exec"], l["cps"][0]))
+    nao_encontrados = sorted(alvo_cps - cps_vazios_na_planilha - cps_ja_preenchidos)
+
+    return {
+        "lotes": lotes,
+        "total_pendentes": len(cps_vazios_na_planilha),
+        "total_ja_preenchidos": len(cps_ja_preenchidos),
+        "duplicados": sorted(duplicados),
+        "nao_encontrados": nao_encontrados,
+        "ultimo_rg": ultimo_rg,
+        "equipes": sorted(equipes_encontradas),
+        "turnos": sorted(turnos_encontrados),
+        "meta_leitura": meta_leitura,
+    }
+
+
+# ==============================================================================
+# MOTOR DE GRAVAÇÃO XML (PRESERVA 100% DA INTEGRIDADE DO XLSX)
+# ==============================================================================
+
+def carregar_contraprovas(caminho_planilha: str) -> set:
+    cps = set()
+    try:
+        wb = openpyxl.load_workbook(caminho_planilha, data_only=True, read_only=True)
+        if "DADOS.C.P" in wb.sheetnames:
+            ws = wb["DADOS.C.P"]
+            for row in ws.iter_rows(min_row=2, values_only=True):
+                if (
+                    len(row) >= 3
+                    and isinstance(row[1], (int, float))
+                    and isinstance(row[2], (int, float))
+                    and row[2] > 0
+                ):
+                    cps.add(int(row[1]))
+        wb.close()
+    except Exception:
+        pass
+    return cps
+
+
+def extrair_estilos_com_borda(styles_xml: str) -> set[str]:
+    """Retorna os índices de estilo (cellXfs) que possuem borda visível no styles.xml."""
+    com_borda = set()
+    if not styles_xml:
+        return com_borda
+    try:
+        root = ET.fromstring(styles_xml.encode("utf-8"))
+        ns = {"m": NS_MAIN}
+        borders_visiveis = set()
+        borders_el = root.find("m:borders", ns)
+        if borders_el is not None:
+            for idx_b, b_el in enumerate(borders_el.findall("m:border", ns)):
+                for lado in ("left", "right", "top", "bottom"):
+                    l_el = b_el.find(f"m:{lado}", ns)
+                    if l_el is not None and l_el.attrib.get("style"):
+                        borders_visiveis.add(str(idx_b))
+                        break
+        cell_xfs = root.find("m:cellXfs", ns)
+        if cell_xfs is not None:
+            for idx_xf, xf in enumerate(cell_xfs.findall("m:xf", ns)):
+                if xf.attrib.get("borderId", "0") in borders_visiveis:
+                    com_borda.add(str(idx_xf))
+    except Exception:
+        pass
+    return com_borda
+
+
+def extrair_estilos_colunas(sheet_xml: str) -> dict[int, str]:
+    """Lê estilos definidos em nível de coluna (<cols><col style='...'/>)."""
+    col_styles = {}
+    m_cols = re.search(r"<cols\b[^>]*>.*?</cols>", sheet_xml, re.S)
+    if not m_cols:
+        return col_styles
+    try:
+        wrapped = f'<w xmlns="{NS_MAIN}">{m_cols.group(0)}</w>'
+        cols_el = ET.fromstring(wrapped.encode("utf-8"))[0]
+        for col_el in cols_el.findall(f"{{{NS_MAIN}}}col"):
+            st = col_el.attrib.get("style")
+            if st and st != "0":
+                c_min = int(col_el.attrib.get("min", "0"))
+                c_max = int(col_el.attrib.get("max", "0"))
+                for ci in range(c_min, c_max + 1):
+                    col_styles[ci] = st
+    except Exception:
+        pass
+    return col_styles
+
+
+def extrair_estilos_referencia(
+    sheet_xml: str, estilos_com_borda: set[str] | None = None
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Extrai o estilo predominante de cada coluna (priorizando estilos com borda)
+    para usar APENAS quando a célula ainda não existe no XML da linha."""
+    estilos_com_borda = estilos_com_borda or set()
+    cont_borda: dict[str, dict[str, int]] = {}
+    cont_geral: dict[str, dict[str, int]] = {}
+
+    matches = list(re.finditer(r'<row\b[^>]*\br="(\d+)"[^>]*>.*?</row>', sheet_xml, re.S))
+    amostradas = 0
+    for m in reversed(matches):
+        r_num = int(m.group(1))
+        if r_num <= 1:
+            continue
+        row_xml = m.group(0)
+        if 'r="A' not in row_xml:
+            continue
+        try:
+            wrapped = f'<w xmlns="{NS_MAIN}" xmlns:x14ac="{NS_X14AC}">{row_xml}</w>'
+            row_el = ET.fromstring(wrapped.encode("utf-8"))[0]
+        except Exception:
+            continue
+        for c in row_el.findall(TAG_C):
+            st = c.attrib.get("s")
+            if not st or st == "0":
+                continue
+            col = col_from_ref(c.attrib["r"])
+            d_g = cont_geral.setdefault(col, {})
+            d_g[st] = d_g.get(st, 0) + 1
+            if st in estilos_com_borda:
+                d_b = cont_borda.setdefault(col, {})
+                d_b[st] = d_b.get(st, 0) + 1
+        amostradas += 1
+        if amostradas >= 150:
+            break
+
+    estilos_borda = {
+        col: max(cnts.items(), key=lambda kv: kv[1])[0]
+        for col, cnts in cont_borda.items()
+    }
+    estilos_geral = {
+        col: max(cnts.items(), key=lambda kv: kv[1])[0]
+        for col, cnts in cont_geral.items()
+    }
+    return estilos_borda, estilos_geral
+
+
+def preencher_planilha(
+    caminho_planilha: str,
+    caminho_vazios: str,
+    caminho_saida: str,
+    cps_permitidos: set | None = None,
+    extras_por_cp: dict | None = None,
+    replicar_segmento_dia: bool = True,
+    log_fn=print,
+) -> dict:
+    t0 = time.time()
+    extras_por_cp = extras_por_cp or {}
+
+    log_fn("1/4 Lendo dados da planilha de CPs...")
+    vazios_by_cp, duplicados, meta_leitura = carregar_vazios(caminho_vazios)
+    if cps_permitidos is not None:
+        alvo_cps = {cp for cp in cps_permitidos if cp in vazios_by_cp}
+        log_fn(
+            f"    -> Aba '{meta_leitura['aba']}' (cab. linha {meta_leitura['linha_cabecalho']}) "
+            f"| CPs selecionados para preenchimento: {len(alvo_cps)}."
+        )
+    else:
+        alvo_cps = set(vazios_by_cp.keys())
+        log_fn(
+            f"    -> Aba '{meta_leitura['aba']}' (cab. linha {meta_leitura['linha_cabecalho']}) "
+            f"| {len(alvo_cps)} CPs únicos (duplicados ignorados: {len(duplicados)})."
+        )
+
+    log_fn("2/4 Verificando contra provas (DADOS.C.P)...")
+    contraprovas = carregar_contraprovas(caminho_planilha)
+
+    log_fn("3/4 Atualizando somente os valores na aba DADOS (sem alterar formatação/bordas)...")
+    tmp_saida = f"{caminho_saida}.tmp_{os.getpid()}"
+
+    try:
+        with zipfile.ZipFile(caminho_planilha, "r") as zin:
+            dados_xml_path = localizar_xml_aba(zin, "DADOS")
+            sheet_xml = zin.read(dados_xml_path).decode("utf-8")
+            wb_xml = zin.read("xl/workbook.xml").decode("utf-8")
+            ss_xml = zin.read("xl/sharedStrings.xml").decode("utf-8")
+            styles_xml = (
+                zin.read("xl/styles.xml").decode("utf-8")
+                if "xl/styles.xml" in zin.namelist()
+                else ""
+            )
+
+            ns = {"m": NS_MAIN}
+            ss_root = ET.fromstring(ss_xml.encode("utf-8"))
+            ss_map = {}
+            ss_total_unique = 0
+            for idx_s, si in enumerate(ss_root.findall("m:si", ns)):
+                txt = "".join(t.text or "" for t in si.findall(".//m:t", ns))
+                if txt not in ss_map:
+                    ss_map[txt] = idx_s
+                ss_total_unique += 1
+
+            novos_si_xml = []
+            added_unique = 0
+
+            def get_ss_index(texto: str) -> int:
+                nonlocal ss_total_unique, added_unique
+                if texto not in ss_map:
+                    ss_map[texto] = ss_total_unique
+                    ss_total_unique += 1
+                    added_unique += 1
+                    space_attr = (
+                        ' xml:space="preserve"'
+                        if (texto.startswith(" ") or texto.endswith(" "))
+                        else ""
+                    )
+                    novos_si_xml.append(f"<si><t{space_attr}>{escape(texto)}</t></si>")
+                return ss_map[texto]
+
+            estilos_com_borda = extrair_estilos_com_borda(styles_xml)
+            estilos_colunas = extrair_estilos_colunas(sheet_xml)
+            estilos_ref_borda, estilos_ref_geral = extrair_estilos_referencia(
+                sheet_xml, estilos_com_borda
+            )
+
+            added_ss_refs = 0
+            preenchidos = []
+            ignorados_existentes = []
+            encontrados_na_planilha = set()
+
+            cp_a_re = re.compile(r'<c\b[^>]*\br="A\d+"[^>]*><v>(\d+)</v></c>')
+
+            def editar_linha(match):
+                nonlocal added_ss_refs
+                full_row_xml = match.group(0)
+                m_cp = cp_a_re.search(full_row_xml)
+                if not m_cp:
+                    return full_row_xml
+
+                cp_num = int(m_cp.group(1))
+                if cp_num not in alvo_cps:
+                    return full_row_xml
+
+                encontrados_na_planilha.add(cp_num)
+                r_num = int(match.group(1))
+
+                wrapped = f'<w xmlns="{NS_MAIN}" xmlns:x14ac="{NS_X14AC}">{full_row_xml}</w>'
+                row_el = ET.fromstring(wrapped.encode("utf-8"))[0]
+                c_by_col = {col_from_ref(c.attrib["r"]): c for c in row_el.findall(TAG_C)}
+
+                b_el = c_by_col.get("B")
+                if b_el is not None and (
+                    b_el.find(TAG_V) is not None or b_el.find(TAG_IS) is not None
+                ):
+                    ignorados_existentes.append(cp_num)
+                    return full_row_xml
+
+                registro = vazios_by_cp[cp_num]
+                valores = dict(registro["values"])
+                calc_map = dict(registro["calc"])
+                calc_map["E"] = ("str", "SIM" if cp_num in contraprovas else "NÃO")
+
+                ext = extras_por_cp.get(cp_num, {})
+                est_ini = ext.get("est_inicial")
+                est_fim = ext.get("est_final")
+                rg_val = ext.get("rg")
+                turno_val = str(ext.get("turno") or "").strip().upper()
+                equipe_val = str(ext.get("equipe") or "").strip().upper()
+                ton_val = ext.get("toneladas")
+                traco_ext = str(ext.get("traco") or "").strip()
+                proj_ext = str(ext.get("projeto") or "").strip()
+
+                if traco_ext:
+                    valores["AE"] = traco_ext
+                if proj_ext:
+                    valores["AF"] = proj_ext
+                if est_ini is not None:
+                    valores["T"] = est_ini
+                    if replicar_segmento_dia:
+                        valores["AC"] = est_ini
+                if est_fim is not None:
+                    valores["U"] = est_fim
+                    if replicar_segmento_dia:
+                        valores["AD"] = est_fim
+                if est_ini is not None and est_fim is not None:
+                    calc_map["V"] = ("num", abs(est_fim - est_ini))
+                if rg_val is not None:
+                    valores["W"] = rg_val
+                if turno_val:
+                    valores["Z"] = turno_val
+                if equipe_val:
+                    valores["AA"] = equipe_val
+                if ton_val is not None:
+                    valores["AW"] = ton_val
+
+                row_style = (
+                    row_el.attrib.get("s")
+                    if row_el.attrib.get("customFormat") == "1"
+                    and row_el.attrib.get("s", "0") != "0"
+                    else None
+                )
+
+                inseriu_celula_nova = False
+
+                for col, val in valores.items():
+                    if col in c_by_col:
+                        # Preserva 100% o estilo/bordas originais da célula sem sobrescrever 's'
+                        c_el = c_by_col[col]
+                    else:
+                        c_el = ET.Element(TAG_C, {"r": f"{col}{r_num}"})
+                        col_idx = col_to_idx(col)
+                        col_st = estilos_colunas.get(col_idx)
+                        if col_st and col_st in estilos_com_borda:
+                            c_el.attrib["s"] = col_st
+                        elif col in estilos_ref_borda:
+                            c_el.attrib["s"] = estilos_ref_borda[col]
+                        elif row_style:
+                            c_el.attrib["s"] = row_style
+                        elif col_st:
+                            c_el.attrib["s"] = col_st
+                        elif col in estilos_ref_geral:
+                            c_el.attrib["s"] = estilos_ref_geral[col]
+                        c_by_col[col] = c_el
+                        inseriu_celula_nova = True
+
+                    was_ss = c_el.attrib.get("t") == "s"
+                    for ch in list(c_el):
+                        c_el.remove(ch)
+
+                    if isinstance(val, str):
+                        c_el.attrib["t"] = "s"
+                        if not was_ss:
+                            added_ss_refs += 1
+                        v_el = ET.SubElement(c_el, TAG_V)
+                        v_el.text = str(get_ss_index(val))
+                    else:
+                        c_el.attrib.pop("t", None)
+                        v_el = ET.SubElement(c_el, TAG_V)
+                        v_el.text = format_num(val)
+
+                for fcol, (kind, val) in calc_map.items():
+                    c_el = c_by_col.get(fcol)
+                    if c_el is None or c_el.find(TAG_F) is None:
+                        continue
+                    v_el = c_el.find(TAG_V)
+                    if v_el is None:
+                        v_el = ET.SubElement(c_el, TAG_V)
+                    if kind == "str":
+                        c_el.attrib["t"] = "str"
+                        v_el.text = str(val)
+                    else:
+                        c_el.attrib.pop("t", None)
+                        v_el.text = format_num(val)
+
+                if rg_val is not None:
+                    ax_el = c_by_col.get("AX")
+                    if ax_el is not None and ax_el.find(TAG_F) is not None:
+                        ax_v = ax_el.find(TAG_V)
+                        if ax_v is not None:
+                            ax_el.remove(ax_v)
+
+                if inseriu_celula_nova:
+                    for ch in list(row_el):
+                        row_el.remove(ch)
+                    for col_k in sorted(c_by_col.keys(), key=col_to_idx):
+                        row_el.append(c_by_col[col_k])
+
+                preenchidos.append(cp_num)
+                out_row = ET.tostring(row_el, encoding="unicode")
+                out_row = re.sub(
+                    r"^(<row\b[^>]*>)",
+                    lambda mm: re.sub(
+                        r'\s+xmlns(?::[a-zA-Z0-9]+)?="[^"]*"', "", mm.group(1)
+                    ),
+                    out_row,
+                    count=1,
+                )
+                return out_row
+
+            novo_sheet_xml = re.sub(
+                r'<row\b[^>]*\br="(\d+)"[^>]*>.*?</row>',
+                editar_linha,
+                sheet_xml,
+                flags=re.S,
+            )
+
+            if novos_si_xml:
+                ss_xml = ss_xml.replace("</sst>", "".join(novos_si_xml) + "</sst>")
+            if added_ss_refs or added_unique:
+                old_count = int(ss_root.attrib.get("count", 0))
+                old_unique = int(
+                    ss_root.attrib.get("uniqueCount", ss_total_unique - added_unique)
+                )
+                ss_xml = re.sub(
+                    r'\bcount="\d+"', f'count="{old_count + added_ss_refs}"', ss_xml, count=1
+                )
+                ss_xml = re.sub(
+                    r'\buniqueCount="\d+"',
+                    f'uniqueCount="{old_unique + added_unique}"',
+                    ss_xml,
+                    count=1,
+                )
+
+            if 'fullCalcOnLoad="1"' not in wb_xml:
+                if 'fullCalcOnLoad="0"' in wb_xml:
+                    wb_xml = wb_xml.replace('fullCalcOnLoad="0"', 'fullCalcOnLoad="1"')
+                else:
+                    wb_xml = re.sub(
+                        r'(<calcPr\b[^>]*?)(\s*/?>)',
+                        r'\1 fullCalcOnLoad="1"\2',
+                        wb_xml,
+                        count=1,
+                    )
+
+            ET.fromstring(novo_sheet_xml.encode("utf-8"))
+            ET.fromstring(ss_xml.encode("utf-8"))
+            ET.fromstring(wb_xml.encode("utf-8"))
+
+            log_fn("4/4 Gravando arquivo final com segurança...")
+            with zipfile.ZipFile(tmp_saida, "w", zipfile.ZIP_DEFLATED) as zout:
+                for item in zin.infolist():
+                    if item.filename == dados_xml_path:
+                        zout.writestr(item, novo_sheet_xml.encode("utf-8"))
+                    elif item.filename == "xl/sharedStrings.xml":
+                        zout.writestr(item, ss_xml.encode("utf-8"))
+                    elif item.filename == "xl/workbook.xml":
+                        zout.writestr(item, wb_xml.encode("utf-8"))
+                    else:
+                        zout.writestr(item, zin.read(item.filename))
+
+        os.replace(tmp_saida, caminho_saida)
+    except Exception:
+        if os.path.exists(tmp_saida):
+            with suppress(OSError):
+                os.remove(tmp_saida)
+        raise
+
+    nao_encontrados = sorted(alvo_cps - encontrados_na_planilha)
+    elapsed = time.time() - t0
+
+    log_fn(
+        f"[OK] {len(preenchidos)} CP(s) gravado(s)"
+        + (f" ({formatar_faixa_cps(preenchidos)})" if preenchidos else "")
+        + f" | Ignorados: {len(ignorados_existentes)} | Tempo: {elapsed:.2f}s"
+    )
+    if nao_encontrados:
+        log_fn(f"[AVISO] CPs não encontrados na col. A de DADOS: {nao_encontrados}")
+    log_fn(f"[SALVO] {caminho_saida}")
+
+    return {
+        "preenchidos": sorted(preenchidos),
+        "ignorados": sorted(ignorados_existentes),
+        "duplicados": sorted(duplicados),
+        "nao_encontrados": nao_encontrados,
+        "tempo_s": elapsed,
+        "saida": caminho_saida,
+    }
+
+
+# ==============================================================================
+# COMPONENTES VISUAIS MODERNOS (DARK DASHBOARD ESTÁTICO — SEM DEPENDÊNCIAS)
+# ==============================================================================
+
+class Tooltip:
+    """Tooltip discreto escuro para exibir caminhos completos nos cartões de arquivo."""
+
+    def __init__(self, widget, texto_fn):
+        self.widget = widget
+        self.texto_fn = texto_fn
+        self._tip = None
+        self._after_id = None
+        widget.bind("<Enter>", self._agendar, add="+")
+        widget.bind("<Leave>", self._ocultar, add="+")
+        widget.bind("<ButtonPress>", self._ocultar, add="+")
+
+    def _agendar(self, _e=None):
+        self._cancelar()
+        self._after_id = self.widget.after(450, self._mostrar)
+
+    def _cancelar(self):
+        if self._after_id is not None:
+            with suppress(Exception):
+                self.widget.after_cancel(self._after_id)
+            self._after_id = None
+
+    def _mostrar(self):
+        texto = self.texto_fn() if callable(self.texto_fn) else str(self.texto_fn or "")
+        if not texto:
+            return
+        with suppress(Exception):
+            x = self.widget.winfo_rootx() + 12
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+            self._tip = tk.Toplevel(self.widget)
+            self._tip.wm_overrideredirect(True)
+            self._tip.wm_geometry(f"+{x}+{y}")
+            lbl = tk.Label(
+                self._tip,
+                text=texto,
+                bg="#0B101A",
+                fg="#E2E8F0",
+                font=("Segoe UI", 8),
+                padx=8,
+                pady=4,
+                relief="solid",
+                bd=1,
+                highlightthickness=0,
+            )
+            lbl.pack()
+
+    def _ocultar(self, _e=None):
+        self._cancelar()
+        if self._tip is not None:
+            with suppress(Exception):
+                self._tip.destroy()
+            self._tip = None
+
+
+class BotaoModerno(tk.Button):
+    """Botão flat dark com efeito hover e estado desabilitado integrado ao tema."""
+
+    def __init__(
+        self,
+        parent,
+        text,
+        command=None,
+        bg=TEMA["primary"],
+        hover_bg=TEMA["primary_hover"],
+        fg=TEMA["txt_white"],
+        font=("Segoe UI", 9, "bold"),
+        padx=10,
+        pady=5,
+        **kwargs,
+    ):
+        self._bg_normal = bg
+        self._bg_hover = hover_bg
+        self._fg_normal = fg
+        super().__init__(
+            parent,
+            text=text,
+            command=command,
+            bg=bg,
+            fg=fg,
+            activebackground=hover_bg,
+            activeforeground=fg,
+            disabledforeground=TEMA["disabled_fg"],
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            font=font,
+            padx=padx,
+            pady=pady,
+            highlightthickness=0,
+            **kwargs,
+        )
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+
+    def _on_enter(self, _e):
+        if str(self["state"]) != "disabled":
+            self.configure(bg=self._bg_hover)
+
+    def _on_leave(self, _e):
+        if str(self["state"]) != "disabled":
+            self.configure(bg=self._bg_normal)
+
+    def set_enabled(self, enabled: bool, text: str | None = None):
+        if text is not None:
+            self.configure(text=text)
+        if enabled:
+            self.configure(state="normal", bg=self._bg_normal, fg=self._fg_normal, cursor="hand2")
+        else:
+            self.configure(
+                state="disabled",
+                bg=TEMA["disabled_bg"],
+                fg=TEMA["disabled_fg"],
+                cursor="arrow",
+            )
+
+
+class TileArquivo(tk.Frame):
+    """Cartão de arquivo com geometria travada para não deslocar o layout ao trocar o nome."""
+
+    def __init__(
+        self,
+        parent,
+        titulo: str,
+        cor_badge: str = "#1D6F42",
+        sigla: str = "X",
+        on_click=None,
+        on_right_click=None,
+        tooltip_fn=None,
+    ):
+        super().__init__(
+            parent,
+            bg=TEMA["bg_tile"],
+            highlightthickness=1,
+            highlightbackground=TEMA["border"],
+            padx=8,
+            pady=8,
+            cursor="hand2",
+        )
+        self.pack_propagate(False)
+        self._cor_badge = cor_badge
+        self._sigla = sigla
+        self._on_click = on_click
+        self._on_right_click = on_right_click
+        self._ativo = False
+
+        self.lbl_tipo = tk.Label(
+            self,
+            text=titulo,
+            bg=TEMA["bg_tile"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 7, "bold"),
+            width=1,
+            cursor="hand2",
+        )
+        self.lbl_tipo.pack(fill="x", pady=(0, 4))
+
+        self.canvas = tk.Canvas(
+            self,
+            width=44,
+            height=48,
+            bg=TEMA["bg_tile"],
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self.canvas.pack()
+
+        self.lbl_nome = tk.Label(
+            self,
+            text="Selecionar...",
+            bg=TEMA["bg_tile"],
+            fg=TEMA["txt_primary"],
+            font=("Segoe UI", 8, "bold"),
+            width=1,
+            cursor="hand2",
+        )
+        self.lbl_nome.pack(fill="x", pady=(6, 2))
+
+        self.lbl_status = tk.Label(
+            self,
+            text="○ Pendente",
+            bg=TEMA["bg_tile"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 7, "bold"),
+            width=1,
+            cursor="hand2",
+        )
+        self.lbl_status.pack(fill="x")
+
+        self._desenhar_icone(False)
+
+        alvos = (self, self.lbl_tipo, self.canvas, self.lbl_nome, self.lbl_status)
+        for w in alvos:
+            w.bind("<Enter>", self._hover_in)
+            w.bind("<Leave>", self._hover_out)
+            w.bind("<Button-1>", self._clicar)
+            if on_right_click:
+                w.bind("<Button-3>", lambda _e: on_right_click())
+            if tooltip_fn:
+                Tooltip(w, tooltip_fn)
+
+    def _desenhar_icone(self, ativo: bool):
+        c = self.canvas
+        c.delete("all")
+        c.create_polygon(
+            8, 3, 29, 3, 38, 12, 38, 44, 8, 44,
+            fill="#E8EEF6" if ativo else "#8C9AB0",
+            outline="#CBD5E1" if ativo else "#64748B",
+            width=1,
+        )
+        c.create_polygon(
+            29, 3, 29, 12, 38, 12,
+            fill="#CBD5E1" if ativo else "#64748B",
+            outline="",
+        )
+        for y in (16, 22, 28, 34):
+            c.create_line(22, y, 34, y, fill="#94A3B8", width=1)
+        cor = self._cor_badge if ativo else "#475569"
+        c.create_rectangle(3, 14, 24, 34, fill=cor, outline="")
+        c.create_text(
+            13, 24, text=self._sigla, fill="#FFFFFF", font=("Segoe UI", 10, "bold")
+        )
+
+    def atualizar_estado(self, nome: str, status_txt: str, ativo: bool, cor_status: str | None = None):
+        self._ativo = ativo
+        self.lbl_nome.configure(text=nome, fg=TEMA["txt_white"] if ativo else TEMA["txt_secondary"])
+        self.lbl_status.configure(
+            text=status_txt,
+            fg=cor_status or (TEMA["emerald"] if ativo else TEMA["txt_muted"]),
+        )
+        self.configure(highlightbackground="#2E6B53" if ativo else TEMA["border"])
+        self._desenhar_icone(ativo)
+
+    def _set_bg(self, cor: str):
+        for w in (self, self.lbl_tipo, self.canvas, self.lbl_nome, self.lbl_status):
+            w.configure(bg=cor)
+
+    def _hover_in(self, _e=None):
+        self._set_bg(TEMA["bg_tile_hover"])
+        self.configure(highlightbackground=TEMA["border_focus"])
+
+    def _hover_out(self, _e=None):
+        self._set_bg(TEMA["bg_tile"])
+        self.configure(highlightbackground="#2E6B53" if self._ativo else TEMA["border"])
+
+    def _clicar(self, _e=None):
+        if self._on_click:
+            self._on_click()
+
+
+class TileAtualizar(tk.Frame):
+    """Botão circular estilizado com largura fixa para carregar/atualizar lotes."""
+
+    def __init__(self, parent, on_click=None):
+        super().__init__(
+            parent,
+            bg=TEMA["bg_card"],
+            width=92,
+            padx=4,
+            pady=8,
+            cursor="hand2",
+        )
+        self.pack_propagate(False)
+        self._on_click = on_click
+        self._enabled = True
+        self._texto = "Atualizar"
+
+        self.canvas = tk.Canvas(
+            self,
+            width=54,
+            height=54,
+            bg=TEMA["bg_card"],
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self.canvas.pack(pady=(12, 6))
+
+        self.lbl = tk.Label(
+            self,
+            text=self._texto,
+            bg=TEMA["bg_card"],
+            fg=TEMA["txt_primary"],
+            font=("Segoe UI", 8, "bold"),
+            width=1,
+            cursor="hand2",
+        )
+        self.lbl.pack(fill="x")
+
+        self.lbl_sub = tk.Label(
+            self,
+            text="Carregar lotes",
+            bg=TEMA["bg_card"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 7),
+            width=1,
+            cursor="hand2",
+        )
+        self.lbl_sub.pack(fill="x")
+
+        self._desenhar(False)
+        for w in (self, self.canvas, self.lbl, self.lbl_sub):
+            w.bind("<Enter>", lambda _e: self._desenhar(True) if self._enabled else None)
+            w.bind("<Leave>", lambda _e: self._desenhar(False))
+            w.bind("<Button-1>", self._clicar)
+
+    def _desenhar(self, hover: bool):
+        c = self.canvas
+        c.delete("all")
+        if not self._enabled:
+            cor_anel = TEMA["disabled_fg"]
+            cor_centro = TEMA["disabled_bg"]
+        else:
+            cor_anel = "#34D399" if hover else "#10B981"
+            cor_centro = "#233044" if hover else "#1C2536"
+        c.create_oval(5, 5, 49, 49, fill=cor_centro, outline=cor_anel, width=3)
+        c.create_text(
+            27,
+            27,
+            text="↻",
+            fill="#FFFFFF" if self._enabled else TEMA["disabled_fg"],
+            font=("Segoe UI", 16, "bold"),
+        )
+
+    def _clicar(self, _e=None):
+        if self._enabled and self._on_click:
+            self._on_click()
+
+    def set_enabled(self, enabled: bool, text: str | None = None):
+        self._enabled = enabled
+        if text is not None:
+            self._texto = text
+            self.lbl.configure(text=text)
+        self.lbl.configure(fg=TEMA["txt_primary"] if enabled else TEMA["disabled_fg"])
+        cur = "hand2" if enabled else "arrow"
+        for w in (self, self.canvas, self.lbl, self.lbl_sub):
+            w.configure(cursor=cur)
+        self._desenhar(False)
+
+
+# ==============================================================================
+# INTERFACE GRÁFICA MODERNA DARK (SETORES ESTÁTICOS + ENVIO EM LOTE)
+# ==============================================================================
+
+class AppPreenchimentoCP:
+    def __init__(self, root, voltar_menu_callback=None):
+        self.root = root
+        self.voltar_menu_callback = voltar_menu_callback
+        self.root.title("Preenchimento de Vazios - Central de Ferramentas")
+        self.root.geometry("1260x760")
+        self.root.minsize(1060, 680)
+        self.root.configure(bg=TEMA["bg_app"])
+
+        prefs = carregar_preferencias()
+
+        self.var_planilha = tk.StringVar()
+        self.var_vazios = tk.StringVar()
+        self.var_saida = tk.StringVar()
+        self.var_modo_salvamento = tk.StringVar(value=prefs["modo_salvamento"])
+        self.ultima_pasta_vazios = prefs.get("ultima_pasta_vazios", "")
+        self.var_status_rodape = tk.StringVar(
+            value="Selecione a planilha de ensaios (VAZIOS CP, Extração, CSV...) para carregar os lotes."
+        )
+        self.var_status_planilha = tk.StringVar(value="● Planilha CP não selecionada")
+        self.var_resumo_arquivos = tk.StringVar(value="Nenhum arquivo selecionado")
+
+        # KPIs do topo
+        self.var_kpi_lotes = tk.StringVar(value="0")
+        self.var_kpi_marcados = tk.StringVar(value="0")
+        self.var_kpi_cps = tk.StringVar(value="0")
+        self.var_kpi_existentes = tk.StringVar(value="0")
+        self.var_kpi_rg = tk.StringVar(value="—")
+
+        # Memória dos últimos valores preenchidos
+        self.ultimas_configs = {
+            "est_inicial": prefs["est_inicial"],
+            "est_final": prefs["est_final"],
+            "rg": prefs["rg"],
+            "turno": prefs["turno"],
+            "equipe": prefs["equipe"],
+            "toneladas": prefs["toneladas"],
+        }
+
+        # Campos do lote selecionado
+        self.var_lote_titulo = tk.StringVar(value="Nenhum lote selecionado")
+        self.var_lote_detalhe = tk.StringVar(value="")
+        self.var_est_ini = tk.StringVar(value=self.ultimas_configs["est_inicial"])
+        self.var_est_fim = tk.StringVar(value=self.ultimas_configs["est_final"])
+        self.var_rg = tk.StringVar(value=self.ultimas_configs["rg"])
+        self.var_turno = tk.StringVar(value=self.ultimas_configs["turno"])
+        self.var_equipe = tk.StringVar(value=self.ultimas_configs["equipe"])
+        self.var_toneladas = tk.StringVar(value=self.ultimas_configs["toneladas"])
+        self.var_replicar_dia = tk.BooleanVar(value=prefs["replicar_dia"])
+        self.var_backup_auto = tk.BooleanVar(value=prefs["backup_auto"])
+
+        self.lotes = []
+        self.ultimo_rg = 0
+        self.backup_criado_para = set()
+        self.copia_ja_criada = False
+        self.campos_manuais = []
+        self.caixas_foco = {}
+        self.log_visivel = False
+        self._carregando_form = False
+        self._form_sujo = False
+
+        self._configurar_estilo_ttk()
+        self._montar_layout()
+        self._registrar_rastreio_form()
+        self._restaurar_planilha_memorizada(prefs)
+        self._atualizar_estado_modo_salvamento()
+        self._configurar_navegacao_e_selecao()
+        self._atualizar_resumo_marcados()
+
+    def _ui_ativa(self) -> bool:
+        try:
+            return bool(self.tree.winfo_exists())
+        except Exception:
+            return False
+
+    def _registrar_rastreio_form(self):
+        for var in (
+            self.var_est_ini,
+            self.var_est_fim,
+            self.var_rg,
+            self.var_turno,
+            self.var_equipe,
+            self.var_toneladas,
+        ):
+            var.trace_add("write", self._marcar_form_sujo)
+
+    def _marcar_form_sujo(self, *_args):
+        if not self._carregando_form:
+            self._form_sujo = True
+
+    def _configurar_estilo_ttk(self):
+        style = ttk.Style(self.root)
+        with suppress(Exception):
+            style.theme_use("clam")
+
+        self.root.option_add("*TCombobox*Listbox.background", TEMA["bg_card"])
+        self.root.option_add("*TCombobox*Listbox.foreground", TEMA["txt_primary"])
+        self.root.option_add("*TCombobox*Listbox.selectBackground", TEMA["primary"])
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+        self.root.option_add("*TCombobox*Listbox.font", ("Segoe UI", 9))
+
+        style.configure(
+            "Dark.Treeview",
+            background=TEMA["bg_table"],
+            foreground=TEMA["txt_primary"],
+            fieldbackground=TEMA["bg_table"],
+            rowheight=28,
+            borderwidth=0,
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Dark.Treeview.Heading",
+            background=TEMA["bg_table_head"],
+            foreground=TEMA["txt_secondary"],
+            font=("Segoe UI", 8, "bold"),
+            relief="flat",
+            borderwidth=0,
+            padding=(6, 7),
+        )
+        style.map(
+            "Dark.Treeview.Heading",
+            background=[("active", "#2C3850")],
+            foreground=[("active", "#FFFFFF")],
+        )
+        style.map(
+            "Dark.Treeview",
+            background=[("selected", TEMA["row_sel_bg"])],
+            foreground=[("selected", TEMA["row_sel_fg"])],
+        )
+
+        style.configure(
+            "Dark.TCombobox",
+            fieldbackground=TEMA["bg_input"],
+            background=TEMA["bg_table_head"],
+            foreground=TEMA["txt_primary"],
+            arrowcolor=TEMA["txt_secondary"],
+            bordercolor=TEMA["bg_input"],
+            lightcolor=TEMA["bg_input"],
+            darkcolor=TEMA["bg_input"],
+            selectbackground=TEMA["primary"],
+            selectforeground="#FFFFFF",
+            borderwidth=0,
+            padding=2,
+            arrowsize=13,
+        )
+        style.map(
+            "Dark.TCombobox",
+            fieldbackground=[("readonly", TEMA["bg_input"]), ("focus", TEMA["bg_input"])],
+            foreground=[("readonly", TEMA["txt_primary"]), ("focus", TEMA["txt_primary"])],
+            background=[("active", "#334155")],
+        )
+
+        style.configure(
+            "Dark.Vertical.TScrollbar",
+            troughcolor=TEMA["bg_table"],
+            background="#334155",
+            darkcolor="#334155",
+            lightcolor="#334155",
+            bordercolor=TEMA["bg_table"],
+            arrowcolor="#94A3B8",
+            gripcount=0,
+        )
+        style.map(
+            "Dark.Vertical.TScrollbar",
+            background=[("active", "#475569")],
+        )
+
+        style.configure(
+            "Dark.Horizontal.TProgressbar",
+            troughcolor=TEMA["bg_statusbar"],
+            background=TEMA["primary"],
+            bordercolor=TEMA["bg_statusbar"],
+            lightcolor=TEMA["primary"],
+            darkcolor=TEMA["primary"],
+            thickness=3,
+        )
+
+    # ----------------------------------------------------------------------
+    # Construção do Layout (Setores 100% Estáticos — Sem Barra Lateral)
+    # ----------------------------------------------------------------------
+
+    def _criar_kpi_pill(self, parent, rotulo: str, var: tk.StringVar, cor_valor: str, largura_val: int = 4):
+        pill = tk.Frame(
+            parent,
+            bg=TEMA["bg_card"],
+            highlightthickness=1,
+            highlightbackground=TEMA["border"],
+            padx=8,
+            pady=4,
+        )
+        tk.Label(
+            pill,
+            text=rotulo,
+            bg=TEMA["bg_card"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 7, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            pill,
+            textvariable=var,
+            bg=TEMA["bg_card"],
+            fg=cor_valor,
+            font=("Segoe UI", 9, "bold"),
+            width=largura_val,
+            anchor="center",
+        ).pack(side="left", padx=(4, 0))
+        return pill
+
+    def _criar_campo_com_icone(self, parent, icone: str, rotulo: str, widget_fn, extra_right_fn=None):
+        """Campo escuro com borda fixa de 2px (muda só a cor no foco, sem deslocar a tela)."""
+        borda = tk.Frame(
+            parent,
+            bg=TEMA["bg_input"],
+            highlightthickness=2,
+            highlightbackground=TEMA["border_input"],
+            highlightcolor=TEMA["border_focus"],
+            padx=8,
+            pady=4,
+        )
+        tk.Label(
+            borda,
+            text=icone,
+            bg=TEMA["bg_input"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 10),
+            width=2,
+        ).pack(side="left", padx=(0, 6))
+
+        miolo = tk.Frame(borda, bg=TEMA["bg_input"])
+        miolo.pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            miolo,
+            text=rotulo,
+            bg=TEMA["bg_input"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 7, "bold"),
+            anchor="w",
+            width=1,
+        ).pack(fill="x")
+
+        widget = widget_fn(miolo)
+        widget.pack(fill="x")
+
+        if extra_right_fn:
+            extra_right_fn(borda)
+
+        self.caixas_foco[widget] = borda
+        return borda, widget
+
+    def _montar_layout(self):
+        # --- TOPBAR (ALTURA TRAVADA) ---
+        topbar = tk.Frame(self.root, bg=TEMA["bg_topbar"], height=54, padx=18)
+        topbar.pack(fill="x")
+        topbar.pack_propagate(False)
+
+        if self.voltar_menu_callback:
+            BotaoModerno(
+                topbar,
+                text="←  Menu Principal",
+                command=self.voltar_menu_callback,
+                bg=TEMA["secondary"],
+                hover_bg=TEMA["secondary_hover"],
+                fg=TEMA["txt_primary"],
+                font=("Segoe UI", 8, "bold"),
+                width=16,
+                padx=8,
+                pady=5,
+            ).pack(side="left", padx=(0, 14), pady=12)
+
+        tk.Label(
+            topbar,
+            text="Preenchimento de Vazios - Central de Ferramentas",
+            bg=TEMA["bg_topbar"],
+            fg=TEMA["txt_white"],
+            font=("Segoe UI", 13, "bold"),
+            anchor="w",
+            width=1,
+        ).pack(side="left", fill="x", expand=True)
+
+        kpis = tk.Frame(topbar, bg=TEMA["bg_topbar"])
+        kpis.pack(side="right", pady=12)
+
+        self._criar_kpi_pill(kpis, "LOTES", self.var_kpi_lotes, "#60A5FA", 4).pack(
+            side="left", padx=(0, 6)
+        )
+        self._criar_kpi_pill(kpis, "MARCADOS", self.var_kpi_marcados, "#34D399", 4).pack(
+            side="left", padx=(0, 6)
+        )
+        self._criar_kpi_pill(kpis, "CPs PEND.", self.var_kpi_cps, "#F87171", 4).pack(
+            side="left", padx=(0, 6)
+        )
+        self._criar_kpi_pill(kpis, "LANÇADOS", self.var_kpi_existentes, "#A7F3D0", 4).pack(
+            side="left", padx=(0, 6)
+        )
+        self._criar_kpi_pill(kpis, "ÚLT. RG", self.var_kpi_rg, "#E2E8F0", 5).pack(
+            side="left", padx=(0, 8)
+        )
+
+        BotaoModerno(
+            kpis,
+            text="?",
+            command=self._mostrar_ajuda,
+            bg=TEMA["secondary"],
+            hover_bg=TEMA["secondary_hover"],
+            fg=TEMA["txt_primary"],
+            font=("Segoe UI", 9, "bold"),
+            width=3,
+            padx=4,
+            pady=3,
+        ).pack(side="left")
+
+        tk.Frame(self.root, bg=TEMA["border_subtle"], height=1).pack(fill="x")
+
+        # --- CONTEÚDO CENTRAL ---
+        content = tk.Frame(self.root, bg=TEMA["bg_app"], padx=18, pady=12)
+        content.pack(fill="both", expand=True)
+
+        # ==================================================================
+        # BLOCO SUPERIOR TRAVADO (56% ARQUIVOS | 44% DADOS DO LANÇAMENTO)
+        # ==================================================================
+        top_grid = tk.Frame(content, bg=TEMA["bg_app"], height=256)
+        top_grid.pack(fill="x", pady=(0, 12))
+        top_grid.grid_propagate(False)
+        top_grid.columnconfigure(0, weight=56, uniform="top_sec")
+        top_grid.columnconfigure(1, weight=44, uniform="top_sec")
+        top_grid.rowconfigure(0, weight=1)
+
+        # --- ESQUERDA: ARQUIVOS DO PROCESSO ---
+        sec_arq = tk.Frame(top_grid, bg=TEMA["bg_app"])
+        sec_arq.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+        sec_arq.pack_propagate(False)
+
+        hdr_arq = tk.Frame(sec_arq, bg=TEMA["bg_app"], height=20)
+        hdr_arq.pack(fill="x", pady=(0, 6))
+        hdr_arq.pack_propagate(False)
+        tk.Label(
+            hdr_arq,
+            text="ARQUIVOS DO PROCESSO",
+            bg=TEMA["bg_app"],
+            fg=TEMA["txt_section"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            hdr_arq,
+            text="Clique nos cartões para selecionar ou trocar",
+            bg=TEMA["bg_app"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 7),
+        ).pack(side="right")
+
+        card_arq = tk.Frame(
+            sec_arq,
+            bg=TEMA["bg_card"],
+            highlightthickness=1,
+            highlightbackground=TEMA["border"],
+            padx=12,
+            pady=12,
+        )
+        card_arq.pack(fill="both", expand=True)
+        card_arq.pack_propagate(False)
+
+        tiles_row = tk.Frame(card_arq, bg=TEMA["bg_card"], height=144)
+        tiles_row.pack(fill="x")
+        tiles_row.grid_propagate(False)
+        tiles_row.columnconfigure(0, weight=1, uniform="tile")
+        tiles_row.columnconfigure(1, weight=1, uniform="tile")
+        tiles_row.columnconfigure(2, weight=1, uniform="tile")
+        tiles_row.columnconfigure(3, weight=0, minsize=94)
+        tiles_row.rowconfigure(0, weight=1)
+
+        self.tile_planilha = TileArquivo(
+            tiles_row,
+            titulo="CORPO DE PROVA",
+            cor_badge="#1D6F42",
+            sigla="X",
+            on_click=self._escolher_planilha,
+            on_right_click=self._esquecer_planilha_cp,
+            tooltip_fn=lambda: (
+                f"Planilha Corpo de Prova (memorizada):\n{self.var_planilha.get()}\n\n"
+                f"Clique esquerdo: trocar planilha\nClique direito: esquecer planilha salva"
+                if self.var_planilha.get()
+                else "Clique para selecionar a planilha CORPO DE PROVA (.xlsx).\n"
+                "Ela ficará memorizada para os próximos usos."
+            ),
+        )
+        self.tile_planilha.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+
+        self.tile_vazios = TileArquivo(
+            tiles_row,
+            titulo="ENSAIOS / VAZIOS",
+            cor_badge="#0F766E",
+            sigla="X",
+            on_click=self._escolher_vazios,
+            tooltip_fn=lambda: (
+                f"Planilha de Ensaios / CPs:\n{self.var_vazios.get()}\n\nClique para trocar"
+                if self.var_vazios.get()
+                else "Clique para selecionar a planilha de ensaios (VAZIOS CP, Extração Consolidada, CSV...)"
+            ),
+        )
+        self.tile_vazios.grid(row=0, column=1, sticky="nsew", padx=(0, 8))
+
+        self.tile_destino = TileArquivo(
+            tiles_row,
+            titulo="SAÍDA / MODO",
+            cor_badge="#2563EB",
+            sigla="S",
+            on_click=self._alternar_ou_editar_destino,
+            tooltip_fn=lambda: (
+                f"Modo atual: {'Criar cópia' if self.var_modo_salvamento.get() == 'copia' else 'Salvar direto na própria planilha'}\n"
+                f"Destino: {self.var_saida.get() or '—'}\n\nClique para alterar o arquivo de cópia ou alternar o modo"
+            ),
+        )
+        self.tile_destino.grid(row=0, column=2, sticky="nsew", padx=(0, 8))
+
+        self.btn_carregar = TileAtualizar(tiles_row, on_click=self._carregar_lotes)
+        self.btn_carregar.grid(row=0, column=3, sticky="nsew")
+
+        # Faixa inferior do card de arquivos (ALTURA E SLOT FIXOS)
+        barra_modo = tk.Frame(card_arq, bg=TEMA["bg_card"], height=32)
+        barra_modo.pack(fill="x", pady=(14, 0))
+        barra_modo.pack_propagate(False)
+
+        seg = tk.Frame(
+            barra_modo,
+            bg=TEMA["bg_input"],
+            highlightthickness=1,
+            highlightbackground=TEMA["border_input"],
+            padx=2,
+            pady=2,
+        )
+        seg.pack(side="left", pady=1)
+
+        self.btn_modo_salvar = tk.Button(
+            seg,
+            text="Salvar direto",
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            font=("Segoe UI", 8, "bold"),
+            width=12,
+            pady=3,
+            command=lambda: self._selecionar_modo_salvamento("salvar"),
+        )
+        self.btn_modo_salvar.pack(side="left")
+
+        self.btn_modo_copia = tk.Button(
+            seg,
+            text="Criar cópia",
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            font=("Segoe UI", 8, "bold"),
+            width=11,
+            pady=3,
+            command=lambda: self._selecionar_modo_salvamento("copia"),
+        )
+        self.btn_modo_copia.pack(side="left", padx=(2, 0))
+
+        # Slot fixo que alterna entre checkbox backup e botão alterar destino sem mover nada
+        self.slot_modo = tk.Frame(barra_modo, bg=TEMA["bg_card"], width=190, height=28)
+        self.slot_modo.pack(side="left", padx=(10, 0), pady=2)
+        self.slot_modo.pack_propagate(False)
+
+        self.chk_backup = tk.Checkbutton(
+            self.slot_modo,
+            text="Backup antes de sobrescrever",
+            variable=self.var_backup_auto,
+            bg=TEMA["bg_card"],
+            activebackground=TEMA["bg_card"],
+            fg=TEMA["txt_secondary"],
+            activeforeground=TEMA["txt_white"],
+            selectcolor=TEMA["bg_input"],
+            font=("Segoe UI", 8),
+            cursor="hand2",
+            anchor="w",
+            command=self._persistir_preferencias,
+        )
+
+        self.btn_alterar_copia = BotaoModerno(
+            self.slot_modo,
+            text="Alterar destino...",
+            command=self._escolher_saida,
+            bg=TEMA["secondary"],
+            hover_bg=TEMA["secondary_hover"],
+            fg=TEMA["txt_primary"],
+            font=("Segoe UI", 8),
+            width=16,
+            padx=6,
+            pady=3,
+        )
+
+        self.lbl_resumo_arq = tk.Label(
+            barra_modo,
+            textvariable=self.var_resumo_arquivos,
+            bg=TEMA["bg_card"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 7),
+            anchor="e",
+            width=1,
+        )
+        self.lbl_resumo_arq.pack(side="left", fill="x", expand=True, padx=(8, 0))
+
+        # --- DIREITA: DADOS DO LANÇAMENTO (GRADE 2 COLUNAS TRAVADAS) ---
+        sec_dados = tk.Frame(top_grid, bg=TEMA["bg_app"])
+        sec_dados.grid(row=0, column=1, sticky="nsew")
+        sec_dados.pack_propagate(False)
+
+        hdr_dados = tk.Frame(sec_dados, bg=TEMA["bg_app"], height=20)
+        hdr_dados.pack(fill="x", pady=(0, 6))
+        hdr_dados.pack_propagate(False)
+        tk.Label(
+            hdr_dados,
+            text="DADOS DO LANÇAMENTO",
+            bg=TEMA["bg_app"],
+            fg=TEMA["txt_section"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            hdr_dados,
+            text="Enter avança e marca o lote",
+            bg=TEMA["bg_app"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 7),
+        ).pack(side="right")
+
+        card_dados = tk.Frame(
+            sec_dados,
+            bg=TEMA["bg_card"],
+            highlightthickness=1,
+            highlightbackground=TEMA["border"],
+            padx=12,
+            pady=10,
+        )
+        card_dados.pack(fill="both", expand=True)
+        card_dados.pack_propagate(False)
+
+        form_grid = tk.Frame(card_dados, bg=TEMA["bg_card"])
+        form_grid.pack(fill="x")
+        form_grid.columnconfigure(0, weight=1, uniform="fg")
+        form_grid.columnconfigure(1, weight=1, uniform="fg")
+
+        # Linha 0: Estaca Inicial | Estaca Final
+        f_est_ini, self.ent_est_ini = self._criar_campo_com_icone(
+            form_grid,
+            "⌖",
+            "ESTACA INICIAL",
+            lambda p: tk.Entry(
+                p,
+                textvariable=self.var_est_ini,
+                relief="flat",
+                bd=0,
+                width=1,
+                bg=TEMA["bg_input"],
+                fg=TEMA["txt_white"],
+                insertbackground=TEMA["border_focus"],
+                selectbackground=TEMA["primary"],
+                selectforeground="#FFFFFF",
+                font=("Segoe UI", 9),
+            ),
+        )
+        f_est_ini.grid(row=0, column=0, sticky="ew", padx=(0, 8), pady=(0, 8))
+
+        f_est_fim, self.ent_est_fim = self._criar_campo_com_icone(
+            form_grid,
+            "⌖",
+            "ESTACA FINAL",
+            lambda p: tk.Entry(
+                p,
+                textvariable=self.var_est_fim,
+                relief="flat",
+                bd=0,
+                width=1,
+                bg=TEMA["bg_input"],
+                fg=TEMA["txt_white"],
+                insertbackground=TEMA["border_focus"],
+                selectbackground=TEMA["primary"],
+                selectforeground="#FFFFFF",
+                font=("Segoe UI", 9),
+            ),
+        )
+        f_est_fim.grid(row=0, column=1, sticky="ew", pady=(0, 8))
+
+        # Linha 1: Nº RG (+1 largura fixa) | Toneladas (CBUQ)
+        def _add_btn_rg(parent):
+            self.btn_prox_rg = BotaoModerno(
+                parent,
+                text="+1",
+                command=self._sugerir_proximo_rg,
+                bg=TEMA["secondary"],
+                hover_bg=TEMA["secondary_hover"],
+                fg=TEMA["txt_white"],
+                font=("Segoe UI", 8, "bold"),
+                width=9,
+                padx=4,
+                pady=3,
+            )
+            self.btn_prox_rg.pack(side="right", padx=(6, 0))
+
+        f_rg, self.ent_rg = self._criar_campo_com_icone(
+            form_grid,
+            "#",
+            "Nº RG",
+            lambda p: tk.Entry(
+                p,
+                textvariable=self.var_rg,
+                relief="flat",
+                bd=0,
+                width=1,
+                bg=TEMA["bg_input"],
+                fg=TEMA["txt_white"],
+                insertbackground=TEMA["border_focus"],
+                selectbackground=TEMA["primary"],
+                selectforeground="#FFFFFF",
+                font=("Segoe UI", 9),
+            ),
+            extra_right_fn=_add_btn_rg,
+        )
+        f_rg.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(0, 8))
+
+        f_ton, self.ent_toneladas = self._criar_campo_com_icone(
+            form_grid,
+            "⚖",
+            "TONELADAS (CBUQ - COL. AW)",
+            lambda p: tk.Entry(
+                p,
+                textvariable=self.var_toneladas,
+                relief="flat",
+                bd=0,
+                width=1,
+                bg=TEMA["bg_input"],
+                fg=TEMA["txt_white"],
+                insertbackground=TEMA["border_focus"],
+                selectbackground=TEMA["primary"],
+                selectforeground="#FFFFFF",
+                font=("Segoe UI", 9),
+            ),
+        )
+        f_ton.grid(row=1, column=1, sticky="ew", pady=(0, 8))
+
+        # Linha 2: Turno | Equipe
+        f_turno, self.cmb_turno = self._criar_campo_com_icone(
+            form_grid,
+            "◐",
+            "TURNO",
+            lambda p: ttk.Combobox(
+                p,
+                textvariable=self.var_turno,
+                values=TURNOS_PADRAO,
+                style="Dark.TCombobox",
+                width=1,
+                font=("Segoe UI", 9),
+            ),
+        )
+        f_turno.grid(row=2, column=0, sticky="ew", padx=(0, 8))
+
+        f_equipe, self.cmb_equipe = self._criar_campo_com_icone(
+            form_grid,
+            "⚑",
+            "EQUIPE",
+            lambda p: ttk.Combobox(
+                p,
+                textvariable=self.var_equipe,
+                values=EQUIPES_PADRAO,
+                style="Dark.TCombobox",
+                width=1,
+                font=("Segoe UI", 9),
+            ),
+        )
+        f_equipe.grid(row=2, column=1, sticky="ew")
+
+        # Checkbox Replicar Segmento DIA
+        tk.Checkbutton(
+            card_dados,
+            text="Replicar Est. Inicial/Final em Segmento DIA (col. AC/AD)",
+            variable=self.var_replicar_dia,
+            bg=TEMA["bg_card"],
+            activebackground=TEMA["bg_card"],
+            fg=TEMA["txt_secondary"],
+            activeforeground=TEMA["txt_white"],
+            selectcolor=TEMA["bg_input"],
+            font=("Segoe UI", 8),
+            cursor="hand2",
+            anchor="w",
+            command=self._persistir_preferencias,
+        ).pack(fill="x", pady=(10, 0))
+
+        # ==================================================================
+        # BLOCO CENTRAL: LOTES PENDENTES (CABEÇALHO E TABELA TRAVADOS)
+        # ==================================================================
+        hdr_lotes = tk.Frame(content, bg=TEMA["bg_app"], height=30)
+        hdr_lotes.pack(fill="x", pady=(0, 6))
+        hdr_lotes.pack_propagate(False)
+
+        # Botões fixos empacotados primeiro à direita para jamais se moverem
+        BotaoModerno(
+            hdr_lotes,
+            text="✂  Dividir Lote",
+            command=self._dividir_lote,
+            bg=TEMA["secondary"],
+            hover_bg=TEMA["secondary_hover"],
+            fg=TEMA["txt_primary"],
+            width=13,
+            padx=6,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right", pady=2)
+
+        self.btn_desfazer_juncao = BotaoModerno(
+            hdr_lotes,
+            text="↩  Separar Junção",
+            command=self._desfazer_juncao,
+            bg=TEMA["secondary"],
+            hover_bg=TEMA["secondary_hover"],
+            fg=TEMA["txt_primary"],
+            width=16,
+            padx=6,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.btn_desfazer_juncao.pack(side="right", padx=(0, 6), pady=2)
+        self.btn_desfazer_juncao.set_enabled(False)
+
+        self.btn_juntar_lotes = BotaoModerno(
+            hdr_lotes,
+            text="🔗  Juntar Lotes",
+            command=self._juntar_lotes_selecionados,
+            bg=TEMA["indigo"],
+            hover_bg=TEMA["indigo_hover"],
+            fg=TEMA["txt_white"],
+            width=21,
+            padx=6,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.btn_juntar_lotes.pack(side="right", padx=(0, 6), pady=2)
+        self.btn_juntar_lotes.set_enabled(False)
+
+        BotaoModerno(
+            hdr_lotes,
+            text="☐  Desmarcar",
+            command=lambda: self._definir_marcacao_todos(False),
+            bg=TEMA["secondary"],
+            hover_bg=TEMA["secondary_hover"],
+            fg=TEMA["txt_primary"],
+            width=12,
+            padx=6,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right", padx=(0, 6), pady=2)
+
+        BotaoModerno(
+            hdr_lotes,
+            text="☑  Marcar Todos",
+            command=lambda: self._definir_marcacao_todos(True),
+            bg=TEMA["secondary"],
+            hover_bg=TEMA["secondary_hover"],
+            fg=TEMA["emerald"],
+            width=14,
+            padx=6,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right", padx=(0, 6), pady=2)
+
+        tk.Label(
+            hdr_lotes,
+            text="LOTES PENDENTES",
+            bg=TEMA["bg_app"],
+            fg=TEMA["txt_section"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", pady=6)
+
+        tk.Label(
+            hdr_lotes,
+            text="•  Marque ☑ os lotes que deseja preencher juntos na planilha (ou use Espaço)",
+            bg=TEMA["bg_app"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+            width=1,
+        ).pack(side="left", fill="x", expand=True, padx=(8, 10), pady=6)
+
+        card_tab = tk.Frame(
+            content,
+            bg=TEMA["bg_card"],
+            highlightthickness=1,
+            highlightbackground=TEMA["border"],
+            padx=8,
+            pady=8,
+        )
+        card_tab.pack(fill="both", expand=True)
+
+        # Banner de resumo fixo na base do card_tab
+        self.banner_lote = tk.Frame(
+            card_tab,
+            bg=TEMA["footer_normal_bg"],
+            height=30,
+            padx=10,
+            highlightthickness=1,
+            highlightbackground=TEMA["border"],
+        )
+        self.banner_lote.pack(side="bottom", fill="x", pady=(6, 0))
+        self.banner_lote.grid_propagate(False)
+        self.banner_lote.columnconfigure(0, weight=65, uniform="ban")
+        self.banner_lote.columnconfigure(1, weight=35, uniform="ban")
+        self.banner_lote.rowconfigure(0, weight=1)
+
+        self.lbl_lote_titulo = tk.Label(
+            self.banner_lote,
+            textvariable=self.var_lote_titulo,
+            bg=TEMA["footer_normal_bg"],
+            fg=TEMA["footer_normal_fg"],
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+            width=1,
+        )
+        self.lbl_lote_titulo.grid(row=0, column=0, sticky="ew")
+
+        self.lbl_lote_detalhe = tk.Label(
+            self.banner_lote,
+            textvariable=self.var_lote_detalhe,
+            bg=TEMA["footer_normal_bg"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 8),
+            anchor="e",
+            width=1,
+        )
+        self.lbl_lote_detalhe.grid(row=0, column=1, sticky="ew")
+
+        # Área da tabela com pack_propagate(False) para nunca alterar o tamanho dos setores
+        tab_wrap = tk.Frame(card_tab, bg=TEMA["bg_table"])
+        tab_wrap.pack(fill="both", expand=True)
+        tab_wrap.pack_propagate(False)
+
+        colunas = (
+            "sel",
+            "execucao",
+            "cps",
+            "qtd",
+            "pista",
+            "faixa",
+            "traco",
+            "est_ini",
+            "est_fim",
+            "rg",
+            "turno",
+            "equipe",
+            "ton",
+        )
+        self.tree = ttk.Treeview(
+            tab_wrap,
+            columns=colunas,
+            show="headings",
+            selectmode="extended",
+            style="Dark.Treeview",
+        )
+        cfg_cols = [
+            ("sel", "☑", 38, "center"),
+            ("execucao", "Data Exec.", 88, "center"),
+            ("cps", "Faixa de CPs", 122, "center"),
+            ("qtd", "Qtd", 44, "center"),
+            ("pista", "Pista", 68, "center"),
+            ("faixa", "Faixa", 88, "center"),
+            ("traco", "Traço", 142, "w"),
+            ("est_ini", "Est. Ini.", 78, "center"),
+            ("est_fim", "Est. Fim", 78, "center"),
+            ("rg", "Nº RG", 60, "center"),
+            ("turno", "Turno", 76, "center"),
+            ("equipe", "Equipe", 94, "center"),
+            ("ton", "CBUQ (t)", 74, "center"),
+        ]
+        for cid, titulo, larg, anc in cfg_cols:
+            self.tree.heading(cid, text=titulo)
+            self.tree.column(cid, width=larg, anchor=anc, minwidth=34, stretch=(cid == "traco"))
+
+        self.tree.tag_configure("odd", background=TEMA["row_odd"])
+        self.tree.tag_configure("even", background=TEMA["row_even"])
+        self.tree.tag_configure("checked", background=TEMA["row_checked"], foreground="#A7F3D0")
+        self.tree.tag_configure("draft", background=TEMA["row_draft"], foreground="#BFDBFE")
+        self.tree.tag_configure("merged", background=TEMA["row_merged"], foreground="#C7D2FE")
+
+        sb_y = ttk.Scrollbar(
+            tab_wrap, orient="vertical", command=self.tree.yview, style="Dark.Vertical.TScrollbar"
+        )
+        self.tree.configure(yscrollcommand=sb_y.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb_y.pack(side="right", fill="y")
+
+        self.tree.bind("<Button-1>", self._ao_clicar_treeview)
+        self.tree.bind("<space>", self._ao_espaco_treeview)
+        self.tree.bind("<<TreeviewSelect>>", self._ao_selecionar_lote)
+        self.tree.bind("<Double-1>", self._ao_duplo_clique_treeview)
+
+        # Console de Log recolhível (altura fixa quando aberto)
+        self.frm_console = tk.Frame(
+            content,
+            bg=TEMA["bg_console"],
+            height=115,
+            padx=10,
+            pady=8,
+            highlightthickness=1,
+            highlightbackground=TEMA["border"],
+        )
+        self.frm_console.pack_propagate(False)
+        top_console = tk.Frame(self.frm_console, bg=TEMA["bg_console"], height=22)
+        top_console.pack(fill="x", pady=(0, 4))
+        top_console.pack_propagate(False)
+        tk.Label(
+            top_console,
+            text="HISTÓRICO DE EXECUÇÃO",
+            bg=TEMA["bg_console"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 7, "bold"),
+        ).pack(side="left")
+        BotaoModerno(
+            top_console,
+            text="Limpar Log",
+            command=lambda: self.txt_log.delete("1.0", tk.END),
+            bg=TEMA["secondary"],
+            hover_bg=TEMA["secondary_hover"],
+            fg=TEMA["txt_primary"],
+            font=("Segoe UI", 7),
+            width=10,
+            padx=4,
+            pady=2,
+        ).pack(side="right")
+
+        log_inner = tk.Frame(self.frm_console, bg=TEMA["bg_console"])
+        log_inner.pack(fill="both", expand=True)
+
+        self.txt_log = tk.Text(
+            log_inner,
+            bg=TEMA["bg_console"],
+            fg="#E2E8F0",
+            insertbackground="#FFFFFF",
+            font=("Consolas", 8),
+            height=4,
+            relief="flat",
+            bd=0,
+            wrap="word",
+        )
+        sb_log = ttk.Scrollbar(
+            log_inner,
+            orient="vertical",
+            command=self.txt_log.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        self.txt_log.configure(yscrollcommand=sb_log.set)
+        self.txt_log.pack(side="left", fill="both", expand=True)
+        sb_log.pack(side="right", fill="y")
+
+        self.txt_log.tag_config("ok", foreground="#34D399")
+        self.txt_log.tag_config("info", foreground="#60A5FA")
+        self.txt_log.tag_config("warn", foreground="#FBBF24")
+        self.txt_log.tag_config("err", foreground="#F87171")
+
+        # ==================================================================
+        # BARRA DE AÇÕES INFERIOR (ALTURA E LARGURAS DE BOTÕES FIXAS)
+        # ==================================================================
+        self.action_bar = tk.Frame(content, bg=TEMA["bg_app"], height=40)
+        self.action_bar.pack(fill="x", pady=(10, 0))
+        self.action_bar.pack_propagate(False)
+
+        self.btn_adicionar_lote = BotaoModerno(
+            self.action_bar,
+            text="+  PREENCHER PLANILHA",
+            command=self._adicionar_lotes_marcados,
+            bg=TEMA["primary"],
+            hover_bg=TEMA["primary_hover"],
+            fg=TEMA["txt_white"],
+            font=("Segoe UI", 9, "bold"),
+            width=40,
+            padx=10,
+            pady=7,
+        )
+        self.btn_adicionar_lote.pack(side="right", pady=2)
+
+        BotaoModerno(
+            self.action_bar,
+            text="Salvar na Tabela (☑)",
+            command=lambda: self._aplicar_selecionado(marcar_auto=True),
+            bg=TEMA["success"],
+            hover_bg=TEMA["success_hover"],
+            fg=TEMA["txt_white"],
+            font=("Segoe UI", 9, "bold"),
+            width=19,
+            padx=10,
+            pady=7,
+        ).pack(side="right", padx=(0, 8), pady=2)
+
+        BotaoModerno(
+            self.action_bar,
+            text="Limpar Campos",
+            command=self._limpar_selecionado,
+            bg=TEMA["danger_bg"],
+            hover_bg=TEMA["danger_hover"],
+            fg=TEMA["danger_txt"],
+            font=("Segoe UI", 9, "bold"),
+            width=14,
+            padx=10,
+            pady=7,
+        ).pack(side="right", padx=(0, 8), pady=2)
+
+        tk.Label(
+            self.action_bar,
+            text="Dica: clique em ☑ na tabela para marcar vários lotes e preencha todos de uma vez na planilha.",
+            bg=TEMA["bg_app"],
+            fg=TEMA["txt_muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+            width=1,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 12), pady=10)
+
+        # ==================================================================
+        # BARRA DE STATUS NO RODAPÉ (ALTURA E LARGURAS TRAVADAS)
+        # ==================================================================
+        self.progress = ttk.Progressbar(
+            self.root, mode="indeterminate", style="Dark.Horizontal.TProgressbar"
+        )
+        self.progress.pack(fill="x")
+
+        statusbar = tk.Frame(
+            self.root,
+            bg=TEMA["bg_statusbar"],
+            height=30,
+            padx=16,
+            highlightthickness=1,
+            highlightbackground=TEMA["border_subtle"],
+        )
+        statusbar.pack(fill="x")
+        statusbar.pack_propagate(False)
+
+        self.btn_toggle_log = BotaoModerno(
+            statusbar,
+            text="☰  Mostrar Log",
+            command=self._alternar_log,
+            bg=TEMA["secondary"],
+            hover_bg=TEMA["secondary_hover"],
+            fg=TEMA["txt_primary"],
+            font=("Segoe UI", 8, "bold"),
+            width=14,
+            padx=6,
+            pady=2,
+        )
+        self.btn_toggle_log.pack(side="right", pady=3)
+
+        self.lbl_status_planilha = tk.Label(
+            statusbar,
+            textvariable=self.var_status_planilha,
+            bg=TEMA["bg_statusbar"],
+            fg=TEMA["warn"],
+            font=("Segoe UI", 8, "bold"),
+            width=36,
+            anchor="w",
+        )
+        self.lbl_status_planilha.pack(side="left", pady=4)
+
+        tk.Label(
+            statusbar,
+            text="|",
+            bg=TEMA["bg_statusbar"],
+            fg=TEMA["border"],
+            font=("Segoe UI", 8),
+            padx=6,
+        ).pack(side="left", pady=4)
+
+        tk.Label(
+            statusbar,
+            textvariable=self.var_status_rodape,
+            bg=TEMA["bg_statusbar"],
+            fg=TEMA["txt_secondary"],
+            font=("Segoe UI", 8),
+            anchor="w",
+            width=1,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 10), pady=4)
+
+    # ----------------------------------------------------------------------
+    # Log e Ajuda
+    # ----------------------------------------------------------------------
+
+    def _alternar_log(self):
+        if self.log_visivel:
+            self.frm_console.pack_forget()
+            self.btn_toggle_log.configure(text="☰  Mostrar Log")
+            self.log_visivel = False
+        else:
+            self.frm_console.pack(fill="x", pady=(8, 0), before=self.action_bar)
+            self.btn_toggle_log.configure(text="✕  Ocultar Log")
+            self.log_visivel = True
+
+    def _mostrar_ajuda(self):
+        messagebox.showinfo(
+            "Ajuda & Regras de Preenchimento",
+            "• Planilha Corpo de Prova: fica memorizada automaticamente após a primeira seleção "
+            "(clique com o botão direito no cartão dela caso queira desvincular).\n\n"
+            "• Envio em lote (☑): marque na primeira coluna todos os lotes que deseja adicionar "
+            "e clique em '+ PREENCHER PLANILHA' para gravar todos de uma vez na planilha selecionada.\n\n"
+            "• Salvar na Tabela (☑): ao salvar os dados de um lote (ou pressionar Enter no último campo), "
+            "ele já fica marcado com ☑ automaticamente.\n\n"
+            "• Juntar / Dividir Lotes: segure Ctrl ou Shift para selecionar lotes pequenos e juntá-los "
+            "sob o mesmo Nº RG. Lotes acima de 21 CPs são divididos automaticamente.",
+            parent=self.root,
+        )
+
+    # ----------------------------------------------------------------------
+    # Memória automática da Planilha Corpo de Prova + atualização dos cartões
+    # ----------------------------------------------------------------------
+
+    def _restaurar_planilha_memorizada(self, prefs: dict):
+        caminho_salvo = str(prefs.get("caminho_planilha") or "").strip()
+        saida_salva = str(prefs.get("caminho_saida") or "").strip()
+
+        if caminho_salvo and os.path.isfile(caminho_salvo):
+            self.var_planilha.set(caminho_salvo)
+            if self.var_modo_salvamento.get() == "copia":
+                if saida_salva and os.path.abspath(saida_salva) != os.path.abspath(caminho_salvo):
+                    self.var_saida.set(saida_salva)
+                else:
+                    self.var_saida.set(self._sugerir_caminho_copia(caminho_salvo))
+            else:
+                self.var_saida.set(caminho_salvo)
+            self._append_log(f"[MEMÓRIA] Planilha Corpo de Prova restaurada: {caminho_salvo}")
+            self.var_status_rodape.set(
+                "Planilha Corpo de Prova restaurada da memória. Selecione apenas a planilha de ensaios."
+            )
+        else:
+            self.var_status_rodape.set(
+                "Selecione a planilha CORPO DE PROVA (ela ficará memorizada) e a planilha de ensaios."
+            )
+        self._atualizar_tiles_arquivos()
+
+    def _esquecer_planilha_cp(self):
+        if not self.var_planilha.get().strip():
+            return
+        if messagebox.askyesno(
+            "Esquecer Planilha Memorizada",
+            "Deseja desvincular a planilha CORPO DE PROVA memorizada?",
+            parent=self.root,
+        ):
+            self.var_planilha.set("")
+            self.var_saida.set("")
+            self.copia_ja_criada = False
+            self._persistir_preferencias()
+            self._atualizar_tiles_arquivos()
+            self.var_status_rodape.set("Planilha Corpo de Prova removida da memória.")
+
+    def _atualizar_tiles_arquivos(self):
+        planilha = self.var_planilha.get().strip()
+        vazios = self.var_vazios.get().strip()
+        saida = self.var_saida.get().strip()
+        modo = self.var_modo_salvamento.get()
+
+        if planilha and os.path.isfile(planilha):
+            self.tile_planilha.atualizar_estado(
+                truncar_nome_arquivo(planilha, 19), "✔ Memorizada", True
+            )
+            self.var_status_planilha.set(
+                f"✔ Planilha CP: {truncar_nome_arquivo(planilha, 24)}"
+            )
+            self.lbl_status_planilha.configure(fg=TEMA["emerald"])
+        else:
+            self.tile_planilha.atualizar_estado("Selecionar...", "○ Não definida", False)
+            self.var_status_planilha.set("● Planilha CP não selecionada")
+            self.lbl_status_planilha.configure(fg=TEMA["warn"])
+
+        if vazios and os.path.isfile(vazios):
+            self.tile_vazios.atualizar_estado(
+                truncar_nome_arquivo(vazios, 19), "✔ Carregada", True
+            )
+        else:
+            self.tile_vazios.atualizar_estado("Selecionar...", "○ Aguardando", False)
+
+        if modo == "copia":
+            nome_dest = truncar_nome_arquivo(saida, 19) if saida else "Auto (_PREENCHIDA)"
+            self.tile_destino.atualizar_estado(
+                nome_dest,
+                "✔ Modo Cópia" if saida else "○ Modo Cópia",
+                bool(saida),
+                cor_status="#60A5FA" if saida else TEMA["txt_muted"],
+            )
+        else:
+            bak_txt = "✔ Direto + Backup" if self.var_backup_auto.get() else "✔ Salvar Direto"
+            self.tile_destino.atualizar_estado(
+                truncar_nome_arquivo(planilha, 19) if planilha else "Própria planilha",
+                bak_txt if planilha else "○ Salvar Direto",
+                bool(planilha),
+                cor_status="#FBBF24" if planilha else TEMA["txt_muted"],
+            )
+
+        partes = []
+        if planilha:
+            partes.append(f"CP: {os.path.basename(planilha)}")
+        if vazios:
+            partes.append(f"Ensaios: {os.path.basename(vazios)}")
+        self.var_resumo_arquivos.set("  •  ".join(partes) if partes else "Nenhum arquivo selecionado")
+
+    def _estilizar_banner(self, modo: str = "normal"):
+        if modo == "juncao":
+            bg, fg_t, fg_d = TEMA["footer_juncao_bg"], TEMA["footer_juncao_fg"], "#A5B4FC"
+        elif modo == "multi":
+            bg, fg_t, fg_d = TEMA["footer_multi_bg"], TEMA["footer_multi_fg"], "#FCD34D"
+        else:
+            bg, fg_t, fg_d = TEMA["footer_normal_bg"], TEMA["footer_normal_fg"], TEMA["txt_muted"]
+        self.banner_lote.configure(bg=bg)
+        self.lbl_lote_titulo.configure(bg=bg, fg=fg_t)
+        self.lbl_lote_detalhe.configure(bg=bg, fg=fg_d)
+
+    # ----------------------------------------------------------------------
+    # Marcação de múltiplos lotes (☑ / ☐) na tabela
+    # ----------------------------------------------------------------------
+
+    def _tag_do_lote(self, idx: int, lote: dict) -> str:
+        if lote.get("marcado"):
+            return "checked"
+        if lote.get("eh_juncao"):
+            return "merged"
+        tem_rascunho = any(
+            [
+                lote["est_inicial"] is not None,
+                lote["est_final"] is not None,
+                lote["rg"] is not None,
+                bool(lote["turno"]),
+                bool(lote["equipe"]),
+                lote["toneladas"] is not None,
+            ]
+        )
+        if tem_rascunho:
+            return "draft"
+        return "even" if idx % 2 else "odd"
+
+    def _valores_linha_lote(self, lote: dict) -> tuple:
+        faixa_cps = formatar_faixa_cps(lote["cps"])
+        faixa_cps_exib = f"🔗 {faixa_cps}" if lote.get("eh_juncao") else faixa_cps
+        return (
+            "☑" if lote.get("marcado") else "☐",
+            formatar_data_lote(lote),
+            faixa_cps_exib,
+            len(lote["cps"]),
+            lote["pista"],
+            str(lote["faixa"]),
+            lote["traco"],
+            formatar_estaca_exibicao(lote["est_inicial"]),
+            formatar_estaca_exibicao(lote["est_final"]),
+            "" if lote["rg"] is None else str(lote["rg"]),
+            lote["turno"],
+            lote["equipe"],
+            formatar_toneladas_exibicao(lote["toneladas"]),
+        )
+
+    def _atualizar_linha_visual(self, idx: int):
+        iid = str(idx)
+        if self.tree.exists(iid):
+            lote = self.lotes[idx]
+            self.tree.item(
+                iid,
+                values=self._valores_linha_lote(lote),
+                tags=(self._tag_do_lote(idx, lote),),
+            )
+
+    def _ao_clicar_treeview(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        col = self.tree.identify_column(event.x)
+
+        if region == "heading" and col == "#1":
+            self._alternar_marcar_todos()
+            return "break"
+
+        if region == "cell" and col == "#1":
+            row_id = self.tree.identify_row(event.y)
+            if row_id:
+                idx = int(row_id)
+                self.lotes[idx]["marcado"] = not self.lotes[idx].get("marcado", False)
+                self._atualizar_linha_visual(idx)
+                self._atualizar_resumo_marcados()
+                return "break"
+
+    def _ao_duplo_clique_treeview(self, event):
+        col = self.tree.identify_column(event.x)
+        if col == "#1":
+            return "break"
+        self._focar_campo(self.ent_est_ini)
+
+    def _ao_espaco_treeview(self, _event=None):
+        sel = self.tree.selection()
+        if not sel:
+            return "break"
+        indices = [int(s) for s in sel]
+        todos_marcados = all(self.lotes[i].get("marcado", False) for i in indices)
+        novo_estado = not todos_marcados
+        for i in indices:
+            self.lotes[i]["marcado"] = novo_estado
+            self._atualizar_linha_visual(i)
+        self._atualizar_resumo_marcados()
+        return "break"
+
+    def _alternar_marcar_todos(self):
+        if not self.lotes:
+            return
+        todos_marcados = all(lt.get("marcado", False) for lt in self.lotes)
+        self._definir_marcacao_todos(not todos_marcados)
+
+    def _definir_marcacao_todos(self, estado: bool):
+        if not self.lotes:
+            return
+        for idx, lote in enumerate(self.lotes):
+            lote["marcado"] = estado
+            self._atualizar_linha_visual(idx)
+        self._atualizar_resumo_marcados()
+
+    def _texto_botao_principal(self) -> str:
+        marcados = [lt for lt in self.lotes if lt.get("marcado")]
+        if marcados:
+            total_cps = sum(len(lt["cps"]) for lt in marcados)
+            suf = "S" if len(marcados) > 1 else ""
+            return f"+  PREENCHER ({len(marcados)} LOTE{suf} • {total_cps} CPs)"
+        sel = self.tree.selection() if self._ui_ativa() else ()
+        if sel:
+            total_cps = sum(len(self.lotes[int(s)]["cps"]) for s in sel)
+            if len(sel) > 1:
+                return f"+  PREENCHER ({len(sel)} SELEC. • {total_cps} CPs)"
+            return f"+  PREENCHER (1 LOTE • {total_cps} CPs)"
+        return "+  PREENCHER PLANILHA"
+
+    def _atualizar_resumo_marcados(self):
+        marcados = [lt for lt in self.lotes if lt.get("marcado")]
+        self.var_kpi_marcados.set(str(len(marcados)))
+        if self._ui_ativa() and str(self.btn_adicionar_lote["state"]) != "disabled":
+            self.btn_adicionar_lote.configure(text=self._texto_botao_principal())
+
+    # ----------------------------------------------------------------------
+    # Seleção total ao clicar/focar + Destaque visual estático + ENTER
+    # ----------------------------------------------------------------------
+
+    def _selecionar_tudo(self, widget):
+        with suppress(tk.TclError):
+            if widget.winfo_exists() and isinstance(widget, (tk.Entry, ttk.Combobox)):
+                widget.selection_range(0, tk.END)
+                widget.icursor(tk.END)
+
+    def _focar_campo(self, widget):
+        widget.focus_set()
+        self.root.after_idle(lambda w=widget: self._selecionar_tudo(w))
+        return "break"
+
+    def _ao_clicar_campo(self, event):
+        widget = event.widget
+        if isinstance(widget, ttk.Combobox):
+            with suppress(Exception):
+                if "downarrow" in str(widget.identify(event.x, event.y)):
+                    return
+        self.root.after_idle(lambda w=widget: self._selecionar_tudo(w))
+
+    def _destacar_borda(self, widget, ativo: bool):
+        """Muda apenas a cor da borda (espessura fixa de 2px) para evitar qualquer salto na tela."""
+        borda = self.caixas_foco.get(widget)
+        if borda is not None:
+            with suppress(tk.TclError):
+                borda.configure(
+                    highlightbackground=TEMA["border_focus"] if ativo else TEMA["border_input"]
+                )
+
+    def _memorizar_campo_atual(self, chave: str, var: tk.StringVar):
+        val = var.get().strip()
+        if not val:
+            return
+        if chave in ("est_inicial", "est_final"):
+            try:
+                est_int = parse_estaca_usuario(val)
+                if est_int is not None:
+                    val = formatar_estaca_exibicao(est_int)
+                    var.set(val)
+            except ValueError:
+                return
+        elif chave == "toneladas":
+            try:
+                ton_num = parse_toneladas_usuario(val)
+                if ton_num is not None:
+                    val = formatar_toneladas_exibicao(ton_num)
+                    var.set(val)
+            except ValueError:
+                return
+        elif chave in ("turno", "equipe"):
+            val = val.upper()
+            var.set(val)
+        self.ultimas_configs[chave] = val
+        self._persistir_preferencias()
+
+    def _persistir_preferencias(self):
+        salvar_preferencias(
+            {
+                "caminho_planilha": self.var_planilha.get().strip(),
+                "caminho_saida": self.var_saida.get().strip(),
+                "ultima_pasta_vazios": self.ultima_pasta_vazios,
+                "est_inicial": self.ultimas_configs["est_inicial"],
+                "est_final": self.ultimas_configs["est_final"],
+                "rg": self.ultimas_configs["rg"],
+                "turno": self.ultimas_configs["turno"],
+                "equipe": self.ultimas_configs["equipe"],
+                "toneladas": self.ultimas_configs["toneladas"],
+                "modo_salvamento": self.var_modo_salvamento.get(),
+                "replicar_dia": self.var_replicar_dia.get(),
+                "backup_auto": self.var_backup_auto.get(),
+            }
+        )
+        self._atualizar_tiles_arquivos()
+
+    def _configurar_navegacao_e_selecao(self):
+        self.campos_manuais = [
+            ("est_inicial", self.var_est_ini, self.ent_est_ini),
+            ("est_final", self.var_est_fim, self.ent_est_fim),
+            ("rg", self.var_rg, self.ent_rg),
+            ("toneladas", self.var_toneladas, self.ent_toneladas),
+            ("turno", self.var_turno, self.cmb_turno),
+            ("equipe", self.var_equipe, self.cmb_equipe),
+        ]
+
+        for tecla in ("<Return>", "<KP_Enter>"):
+            self.tree.bind(
+                tecla, lambda _e: self._focar_campo(self.campos_manuais[0][2])
+            )
+
+        for idx, (chave, var, widget) in enumerate(self.campos_manuais):
+            widget.bind("<Button-1>", self._ao_clicar_campo, add="+")
+            widget.bind(
+                "<FocusIn>",
+                lambda _e, w=widget: (
+                    self._destacar_borda(w, True),
+                    self.root.after_idle(lambda ww=w: self._selecionar_tudo(ww)),
+                ),
+                add="+",
+            )
+            widget.bind(
+                "<FocusOut>",
+                lambda _e, w=widget, k=chave, v=var: (
+                    self._destacar_borda(w, False),
+                    self._memorizar_campo_atual(k, v),
+                ),
+                add="+",
+            )
+            if isinstance(widget, ttk.Combobox):
+                widget.bind(
+                    "<<ComboboxSelected>>",
+                    lambda _e, k=chave, v=var: self._memorizar_campo_atual(k, v),
+                    add="+",
+                )
+
+            if idx < len(self.campos_manuais) - 1:
+                proximo = self.campos_manuais[idx + 1][2]
+                for tecla in ("<Return>", "<KP_Enter>"):
+                    widget.bind(
+                        tecla,
+                        lambda _e, k=chave, v=var, nxt=proximo: (
+                            self._memorizar_campo_atual(k, v),
+                            self._focar_campo(nxt),
+                        )[1],
+                    )
+            else:
+                for tecla in ("<Return>", "<KP_Enter>"):
+                    widget.bind(
+                        tecla,
+                        lambda _e, k=chave, v=var: (
+                            self._memorizar_campo_atual(k, v),
+                            self._ao_enter_ultimo_campo(),
+                        )[1],
+                    )
+
+        for tecla in ("<Return>", "<KP_Enter>"):
+            self.btn_adicionar_lote.bind(
+                tecla, lambda _e: (self._adicionar_lotes_marcados(), "break")[1]
+            )
+
+    def _ao_enter_ultimo_campo(self):
+        if self.lotes and len(self.tree.selection()) == 1:
+            idx = self._aplicar_selecionado(marcar_auto=True)
+            if idx is None:
+                return "break"
+        self.btn_adicionar_lote.focus_set()
+        return "break"
+
+    # ----------------------------------------------------------------------
+    # Modo de salvamento (Cópia vs. Salvar direto na própria planilha)
+    # ----------------------------------------------------------------------
+
+    def _sugerir_caminho_copia(self, caminho_origem: str) -> str:
+        if not caminho_origem:
+            return ""
+        base, ext = os.path.splitext(caminho_origem)
+        if base.endswith("_PREENCHIDA"):
+            return caminho_origem
+        return f"{base}_PREENCHIDA{ext}"
+
+    def _alternar_ou_editar_destino(self):
+        if self.var_modo_salvamento.get() == "copia":
+            self._escolher_saida()
+        else:
+            self._selecionar_modo_salvamento("copia")
+
+    def _selecionar_modo_salvamento(self, modo: str):
+        if self.var_modo_salvamento.get() == modo:
+            return
+        self.var_modo_salvamento.set(modo)
+        self.copia_ja_criada = False
+        self._atualizar_estado_modo_salvamento()
+        self._persistir_preferencias()
+        if os.path.isfile(self.var_planilha.get().strip()) and os.path.isfile(
+            self.var_vazios.get().strip()
+        ):
+            self._carregar_lotes(silencioso=True)
+
+    def _atualizar_estado_modo_salvamento(self):
+        modo = self.var_modo_salvamento.get()
+        origem = self.var_planilha.get().strip()
+        self.chk_backup.pack_forget()
+        self.btn_alterar_copia.pack_forget()
+
+        if modo == "copia":
+            self.btn_modo_copia.configure(bg=TEMA["primary"], fg=TEMA["txt_white"])
+            self.btn_modo_salvar.configure(bg=TEMA["bg_input"], fg=TEMA["txt_muted"])
+            self.btn_alterar_copia.pack(side="left", anchor="w")
+            if origem and (
+                not self.var_saida.get().strip()
+                or os.path.abspath(self.var_saida.get().strip()) == os.path.abspath(origem)
+            ):
+                self.var_saida.set(self._sugerir_caminho_copia(origem))
+        else:
+            self.btn_modo_salvar.configure(bg=TEMA["primary"], fg=TEMA["txt_white"])
+            self.btn_modo_copia.configure(bg=TEMA["bg_input"], fg=TEMA["txt_muted"])
+            self.chk_backup.pack(side="left", fill="both", expand=True)
+            self.var_saida.set(origem)
+
+        self._atualizar_tiles_arquivos()
+
+    def _obter_caminhos_ativos(self) -> tuple[str, str]:
+        origem = self.var_planilha.get().strip()
+        if self.var_modo_salvamento.get() == "salvar":
+            return origem, origem
+        copia = self.var_saida.get().strip()
+        if self.copia_ja_criada and os.path.isfile(copia):
+            return copia, copia
+        return origem, copia
+
+    # ----------------------------------------------------------------------
+    # Seleção de arquivos e carregamento dos lotes (preserva rascunhos/marcações)
+    # ----------------------------------------------------------------------
+
+    def _escolher_planilha(self):
+        atual = self.var_planilha.get().strip()
+        pasta_ini = os.path.dirname(atual) if atual and os.path.isdir(os.path.dirname(atual)) else None
+        caminho = filedialog.askopenfilename(
+            title="Selecione a planilha CORPO DE PROVA (será memorizada)",
+            initialdir=pasta_ini,
+            filetypes=[("Planilhas Excel", "*.xlsx")],
+        )
+        if caminho:
+            self.var_planilha.set(caminho)
+            self.copia_ja_criada = False
+            if self.var_modo_salvamento.get() == "copia":
+                self.var_saida.set(self._sugerir_caminho_copia(caminho))
+            else:
+                self.var_saida.set(caminho)
+            self._persistir_preferencias()
+            self._atualizar_estado_modo_salvamento()
+            self._append_log(f"[MEMÓRIA] Planilha Corpo de Prova salva: {caminho}")
+            if os.path.isfile(self.var_vazios.get().strip()):
+                self._carregar_lotes()
+            else:
+                self.var_status_rodape.set(
+                    "Planilha Corpo de Prova memorizada! Agora selecione a planilha de ensaios / CPs."
+                )
+
+    def _escolher_vazios(self):
+        pasta_ini = (
+            self.ultima_pasta_vazios
+            if self.ultima_pasta_vazios and os.path.isdir(self.ultima_pasta_vazios)
+            else None
+        )
+        caminho = filedialog.askopenfilename(
+            title="Selecione a planilha de ensaios / VAZIOS CP",
+            initialdir=pasta_ini,
+            filetypes=[
+                ("Planilhas e CSV", "*.xlsx *.xlsm *.csv *.xls"),
+                ("Planilhas Excel", "*.xlsx *.xlsm"),
+                ("Arquivos CSV", "*.csv"),
+                ("Todos os arquivos", "*.*"),
+            ],
+        )
+        if caminho:
+            self.var_vazios.set(caminho)
+            self.ultima_pasta_vazios = os.path.dirname(caminho)
+            self._persistir_preferencias()
+            self._atualizar_tiles_arquivos()
+            if os.path.isfile(self.var_planilha.get().strip()):
+                self._carregar_lotes()
+            else:
+                self.var_status_rodape.set(
+                    "Planilha de ensaios selecionada. Agora selecione a planilha CORPO DE PROVA."
+                )
+
+    def _escolher_saida(self):
+        atual = self.var_saida.get().strip() or self.var_planilha.get().strip()
+        pasta_ini = os.path.dirname(atual) if atual and os.path.isdir(os.path.dirname(atual)) else None
+        caminho = filedialog.asksaveasfilename(
+            title="Salvar cópia da planilha preenchida",
+            initialdir=pasta_ini,
+            defaultextension=".xlsx",
+            filetypes=[("Planilhas Excel", "*.xlsx")],
+        )
+        if caminho:
+            self.var_saida.set(caminho)
+            self.copia_ja_criada = False
+            self._persistir_preferencias()
+            self._atualizar_tiles_arquivos()
+
+    def _carregar_lotes(self, silencioso: bool = False):
+        planilha_leitura, _ = self._obter_caminhos_ativos()
+        vazios = self.var_vazios.get().strip()
+        if not planilha_leitura or not os.path.isfile(planilha_leitura):
+            if not silencioso:
+                messagebox.showwarning("Aviso", "Selecione a planilha CORPO DE PROVA.")
+            return
+        if not vazios or not os.path.isfile(vazios):
+            if not silencioso:
+                messagebox.showwarning("Aviso", "Selecione a planilha de ensaios / CPs.")
+            return
+
+        self.btn_carregar.set_enabled(False, "Lendo...")
+        self.progress.start(12)
+        self.var_status_rodape.set("Analisando aba DADOS e separando lotes pendentes...")
+
+        rascunhos = {}
+        marcados_salvos = set()
+        juncoes_salvas = []
+        for l in self.lotes:
+            chave_cps = tuple(l["cps"])
+            if l.get("eh_juncao"):
+                juncoes_salvas.append(dict(l))
+            if l.get("marcado"):
+                marcados_salvos.add(chave_cps)
+            if any(
+                [
+                    l["est_inicial"] is not None,
+                    l["est_final"] is not None,
+                    l["rg"] is not None,
+                    l["turno"],
+                    l["equipe"],
+                    l["toneladas"] is not None,
+                ]
+            ):
+                rascunhos[chave_cps] = (
+                    l["est_inicial"],
+                    l["est_final"],
+                    l["rg"],
+                    l["turno"],
+                    l["equipe"],
+                    l["toneladas"],
+                )
+
+        def tarefa():
+            try:
+                info = inspecionar_lotes_pendentes(planilha_leitura, vazios)
+
+                cps_abertos = {cp for l in info["lotes"] for cp in l["cps"]}
+                cps_consumidos_juncao = set()
+                juncoes_validas = []
+                for j in juncoes_salvas:
+                    cps_j = set(j["cps"])
+                    if cps_j and cps_j.issubset(cps_abertos) and not (cps_j & cps_consumidos_juncao):
+                        juncoes_validas.append(j)
+                        cps_consumidos_juncao.update(cps_j)
+
+                if juncoes_validas:
+                    lotes_restantes = [
+                        l for l in info["lotes"] if not (set(l["cps"]) & cps_consumidos_juncao)
+                    ]
+                    lotes_finais = lotes_restantes + juncoes_validas
+                    lotes_finais.sort(key=lambda l: (l["data_exec"], l["cps"][0]))
+                    info["lotes"] = lotes_finais
+
+                for l in info["lotes"]:
+                    chave_cps = tuple(l["cps"])
+                    if chave_cps in rascunhos:
+                        (
+                            l["est_inicial"],
+                            l["est_final"],
+                            l["rg"],
+                            l["turno"],
+                            l["equipe"],
+                            l["toneladas"],
+                        ) = rascunhos[chave_cps]
+                    if chave_cps in marcados_salvos:
+                        l["marcado"] = True
+
+                self.root.after(
+                    0, lambda: self._preencher_tabela_lotes(info) if self._ui_ativa() else None
+                )
+            except Exception as exc:
+                self.root.after(
+                    0,
+                    lambda e=exc: (
+                        (
+                            self.var_status_rodape.set(f"Erro ao carregar: {e}"),
+                            self._append_log(f"[ERRO] {e}"),
+                            messagebox.showerror("Erro ao carregar lotes", str(e)),
+                        )
+                        if self._ui_ativa()
+                        else None
+                    ),
+                )
+            finally:
+                self.root.after(
+                    0,
+                    lambda: (
+                        (
+                            self.progress.stop(),
+                            self.btn_carregar.set_enabled(True, "Atualizar"),
+                        )
+                        if self._ui_ativa()
+                        else None
+                    ),
+                )
+
+        threading.Thread(target=tarefa, daemon=True).start()
+
+    def _preencher_tabela_lotes(self, info: dict):
+        self.lotes = info["lotes"]
+        self.ultimo_rg = info["ultimo_rg"]
+        self.cmb_equipe["values"] = info["equipes"]
+        self.cmb_turno["values"] = info["turnos"]
+
+        self.var_kpi_lotes.set(str(len(self.lotes)))
+        self.var_kpi_cps.set(str(info["total_pendentes"]))
+        self.var_kpi_existentes.set(str(info["total_ja_preenchidos"]))
+        self.var_kpi_rg.set(str(self.ultimo_rg) if self.ultimo_rg else "—")
+        self.btn_prox_rg.configure(text=f"+1 ({self.ultimo_rg + 1})" if self.ultimo_rg else "+1")
+
+        self._redesenhar_treeview(selecionar_idx=0 if self.lotes else None)
+        self._atualizar_resumo_marcados()
+
+        meta_l = info.get("meta_leitura") or {}
+        if meta_l:
+            extras_txt = (
+                f" | Auto-preenchidos: {', '.join(meta_l['extras_auto'])}"
+                if meta_l.get("extras_auto")
+                else ""
+            )
+            self._append_log(
+                f"[LEITURA] Aba '{meta_l.get('aba', '?')}' "
+                f"(cabeçalho linha {meta_l.get('linha_cabecalho', '?')}){extras_txt}"
+            )
+            avisos = meta_l.get("avisos") or []
+            for aviso in avisos[:8]:
+                self._append_log(f"[AVISO] {aviso}")
+            if len(avisos) > 8:
+                self._append_log(f"[AVISO] ... e mais {len(avisos) - 8} aviso(s).")
+
+        msg = (
+            f"Lotes pendentes: {len(self.lotes)} ({info['total_pendentes']} CPs) | "
+            f"Já existentes ignorados: {info['total_ja_preenchidos']} | "
+            f"Último RG: {self.ultimo_rg}"
+        )
+        self.var_status_rodape.set(msg)
+        self._append_log(f"[LOTES] {msg}")
+
+        if self.lotes:
+            self._focar_campo(self.ent_est_ini)
+        else:
+            self._estilizar_banner("normal")
+            self.var_lote_titulo.set("Tudo em dia — nenhum lote pendente!")
+            self.var_lote_detalhe.set("Todos os CPs da planilha de origem já existem na aba DADOS.")
+
+    def _redesenhar_treeview(self, selecionar_idx=None):
+        self.tree.delete(*self.tree.get_children())
+        for idx, lote in enumerate(self.lotes):
+            self.tree.insert(
+                "",
+                "end",
+                iid=str(idx),
+                tags=(self._tag_do_lote(idx, lote),),
+                values=self._valores_linha_lote(lote),
+            )
+        if selecionar_idx is not None and 0 <= selecionar_idx < len(self.lotes):
+            self.tree.selection_set(str(selecionar_idx))
+            self.tree.see(str(selecionar_idx))
+            self._ao_selecionar_lote()
+        else:
+            self._atualizar_botoes_juncao()
+            self._atualizar_resumo_marcados()
+
+    # ----------------------------------------------------------------------
+    # Juntar Lotes Pequenos / Separar Junção / Dividir Lote
+    # ----------------------------------------------------------------------
+
+    def _atualizar_botoes_juncao(self):
+        sel = self.tree.selection()
+        if len(sel) >= 2:
+            total_cps = sum(len(self.lotes[int(s)]["cps"]) for s in sel)
+            self.btn_juntar_lotes.set_enabled(
+                True, f"🔗 Juntar {len(sel)} ({total_cps} CPs)"
+            )
+            self.btn_desfazer_juncao.set_enabled(False)
+        elif len(sel) == 1:
+            lote = self.lotes[int(sel[0])]
+            self.btn_juntar_lotes.set_enabled(False, "🔗  Juntar Lotes")
+            self.btn_desfazer_juncao.set_enabled(bool(lote.get("eh_juncao")))
+        else:
+            self.btn_juntar_lotes.set_enabled(False, "🔗  Juntar Lotes")
+            self.btn_desfazer_juncao.set_enabled(False)
+
+    def _juntar_lotes_selecionados(self) -> int | None:
+        sel = self.tree.selection()
+        if len(sel) < 2:
+            messagebox.showinfo(
+                "Juntar Lotes",
+                "Segure Ctrl (ou Shift) e selecione 2 ou mais lotes na tabela para juntá-los sob o mesmo Nº RG.",
+            )
+            return None
+
+        indices = sorted(int(s) for s in sel)
+        selecionados = [self.lotes[i] for i in indices]
+        total_cps = sum(len(lt["cps"]) for lt in selecionados)
+
+        if total_cps > MAX_CPS_POR_LOTE:
+            continuar = messagebox.askyesno(
+                "Acima de 21 CPs",
+                f"Os {len(selecionados)} lotes selecionados somam {total_cps} CPs "
+                f"(acima do limite padrão de {MAX_CPS_POR_LOTE} CPs por RG).\n\n"
+                f"Deseja juntar mesmo assim?",
+            )
+            if not continuar:
+                return None
+
+        lote_unido = juntar_lotes(selecionados)
+        novos_lotes = [lt for i, lt in enumerate(self.lotes) if i not in indices]
+        novos_lotes.append(lote_unido)
+        novos_lotes.sort(key=lambda l: (l["data_exec"], l["cps"][0]))
+
+        self.lotes = novos_lotes
+        novo_idx = self.lotes.index(lote_unido)
+        self.var_kpi_lotes.set(str(len(self.lotes)))
+
+        self._append_log(
+            f"[LOTES] Junção criada: {len(selecionados)} lotes unidos em 1 registro -> "
+            f"CPs {formatar_faixa_cps(lote_unido['cps'])} ({total_cps} CPs)"
+        )
+        self._redesenhar_treeview(selecionar_idx=novo_idx)
+        self._focar_campo(self.ent_est_ini)
+        return novo_idx
+
+    def _desfazer_juncao(self):
+        sel = self.tree.selection()
+        if len(sel) != 1:
+            return
+        idx = int(sel[0])
+        lote = self.lotes[idx]
+        if not lote.get("eh_juncao") or not lote.get("origem_lotes"):
+            messagebox.showinfo("Separar Junção", "Este lote não é uma junção.")
+            return
+
+        marcado_pai = bool(lote.get("marcado", False))
+        restaurados = [dict(o, eh_juncao=False, marcado=marcado_pai) for o in lote["origem_lotes"]]
+        self.lotes[idx : idx + 1] = restaurados
+        self.lotes.sort(key=lambda l: (l["data_exec"], l["cps"][0]))
+        self.var_kpi_lotes.set(str(len(self.lotes)))
+
+        self._append_log(
+            f"[LOTES] Junção desfeita: restaurados {len(restaurados)} lotes individuais."
+        )
+        self._redesenhar_treeview(selecionar_idx=min(idx, len(self.lotes) - 1))
+
+    # ----------------------------------------------------------------------
+    # Edição do lote selecionado
+    # ----------------------------------------------------------------------
+
+    def _limpar_campos_formulario(self):
+        self._carregando_form = True
+        try:
+            self.var_est_ini.set("")
+            self.var_est_fim.set("")
+            self.var_rg.set("")
+            self.var_turno.set("")
+            self.var_equipe.set("")
+            self.var_toneladas.set("")
+        finally:
+            self._carregando_form = False
+            self._form_sujo = False
+
+    def _ao_selecionar_lote(self, _event=None):
+        sel = self.tree.selection()
+        self._atualizar_botoes_juncao()
+        self._atualizar_resumo_marcados()
+
+        if not sel:
+            self._estilizar_banner("normal")
+            self.var_lote_titulo.set("Nenhum lote selecionado")
+            self.var_lote_detalhe.set("")
+            return
+
+        if len(sel) > 1:
+            indices = sorted(int(s) for s in sel)
+            total_cps = sum(len(self.lotes[i]["cps"]) for i in indices)
+            self._estilizar_banner("multi")
+            self.var_lote_titulo.set(
+                f"{len(sel)} lotes selecionados ({total_cps} CPs no total)"
+            )
+            self.var_lote_detalhe.set(
+                "Espaço marca ☑ todos • '🔗 Juntar Lotes' une no mesmo RG"
+            )
+            return
+
+        idx = int(sel[0])
+        lote = self.lotes[idx]
+        faixa_cps = formatar_faixa_cps(lote["cps"])
+        if lote.get("eh_juncao"):
+            qtd_orig = len(lote.get("origem_lotes", []))
+            self._estilizar_banner("juncao")
+            self.var_lote_titulo.set(
+                f"🔗 JUNÇÃO ({qtd_orig} lotes)  •  {formatar_data_lote(lote)}  •  CPs {faixa_cps} ({len(lote['cps'])} CPs)"
+            )
+        else:
+            self._estilizar_banner("normal")
+            self.var_lote_titulo.set(
+                f"Lote {idx + 1} de {len(self.lotes)}  •  {formatar_data_lote(lote)}  •  CPs {faixa_cps} ({len(lote['cps'])} CPs)"
+            )
+
+        self.var_lote_detalhe.set(
+            f"{lote['pista']}  /  {lote['faixa']}  •  {lote['traco']}"
+        )
+
+        self._carregando_form = True
+        try:
+            self.var_est_ini.set(
+                formatar_estaca_exibicao(lote["est_inicial"])
+                if lote["est_inicial"] is not None
+                else self.ultimas_configs["est_inicial"]
+            )
+            self.var_est_fim.set(
+                formatar_estaca_exibicao(lote["est_final"])
+                if lote["est_final"] is not None
+                else self.ultimas_configs["est_final"]
+            )
+            self.var_rg.set(
+                str(lote["rg"])
+                if lote["rg"] is not None
+                else self.ultimas_configs["rg"]
+            )
+            self.var_turno.set(
+                lote["turno"] if lote["turno"] else self.ultimas_configs["turno"]
+            )
+            self.var_equipe.set(
+                lote["equipe"] if lote["equipe"] else self.ultimas_configs["equipe"]
+            )
+            self.var_toneladas.set(
+                formatar_toneladas_exibicao(lote["toneladas"])
+                if lote["toneladas"] is not None
+                else self.ultimas_configs["toneladas"]
+            )
+        finally:
+            self._carregando_form = False
+            self._form_sujo = False
+
+    def _sugerir_proximo_rg(self):
+        rgs_tabela = [lt["rg"] for lt in self.lotes if lt.get("rg") is not None]
+        base_rg = max([self.ultimo_rg] + rgs_tabela)
+        prox = str(base_rg + 1)
+        self.var_rg.set(prox)
+        self.ultimas_configs["rg"] = prox
+        self._persistir_preferencias()
+        self._focar_campo(self.ent_rg)
+
+    def _ler_formulario(self):
+        est_ini = parse_estaca_usuario(self.var_est_ini.get())
+        est_fim = parse_estaca_usuario(self.var_est_fim.get())
+        rg = parse_rg_usuario(self.var_rg.get())
+        turno = self.var_turno.get().strip().upper()
+        equipe = self.var_equipe.get().strip().upper()
+        toneladas = parse_toneladas_usuario(self.var_toneladas.get())
+        return est_ini, est_fim, rg, turno, equipe, toneladas
+
+    def _aplicar_selecionado(self, marcar_auto: bool = True):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Aviso", "Selecione 1 lote na tabela.")
+            return None
+        try:
+            est_ini, est_fim, rg, turno, equipe, toneladas = self._ler_formulario()
+        except ValueError as exc:
+            messagebox.showerror("Valor inválido", str(exc))
+            return None
+
+        indices = sorted(int(s) for s in sel)
+        if len(indices) > 1:
+            aplicar_varios = messagebox.askyesno(
+                "Aplicar em vários lotes",
+                f"Você selecionou {len(indices)} lotes na tabela.\n\n"
+                f"Deseja aplicar os dados do formulário e marcar ☑ todos os {len(indices)} lotes selecionados?",
+                parent=self.root,
+            )
+            if not aplicar_varios:
+                return None
+
+        for idx in indices:
+            self.lotes[idx]["est_inicial"] = est_ini
+            self.lotes[idx]["est_final"] = est_fim
+            self.lotes[idx]["rg"] = rg
+            self.lotes[idx]["turno"] = turno
+            self.lotes[idx]["equipe"] = equipe
+            self.lotes[idx]["toneladas"] = toneladas
+            if marcar_auto:
+                self.lotes[idx]["marcado"] = True
+
+        if est_ini is not None:
+            self.ultimas_configs["est_inicial"] = formatar_estaca_exibicao(est_ini)
+        if est_fim is not None:
+            self.ultimas_configs["est_final"] = formatar_estaca_exibicao(est_fim)
+        if rg is not None:
+            self.ultimas_configs["rg"] = str(rg)
+        if turno:
+            self.ultimas_configs["turno"] = turno
+        if equipe:
+            self.ultimas_configs["equipe"] = equipe
+        if toneladas is not None:
+            self.ultimas_configs["toneladas"] = formatar_toneladas_exibicao(toneladas)
+        self._persistir_preferencias()
+        self._form_sujo = False
+
+        for idx in indices:
+            self._atualizar_linha_visual(idx)
+        self._atualizar_resumo_marcados()
+        return indices[0]
+
+    def _limpar_selecionado(self):
+        sel = self.tree.selection()
+        if sel:
+            for s in sel:
+                idx = int(s)
+                self.lotes[idx]["est_inicial"] = None
+                self.lotes[idx]["est_final"] = None
+                self.lotes[idx]["rg"] = None
+                self.lotes[idx]["turno"] = ""
+                self.lotes[idx]["equipe"] = ""
+                self.lotes[idx]["toneladas"] = None
+                self._atualizar_linha_visual(idx)
+        self._limpar_campos_formulario()
+        self._atualizar_resumo_marcados()
+        self._focar_campo(self.ent_est_ini)
+
+    def _dividir_lote(self):
+        sel = self.tree.selection()
+        if len(sel) != 1:
+            messagebox.showinfo(
+                "Dividir Lote", "Selecione exatamente 1 lote na tabela para dividir."
+            )
+            return
+        idx = int(sel[0])
+        lote = self.lotes[idx]
+        cps = lote["cps"]
+        if len(cps) < 2:
+            messagebox.showinfo("Dividir Lote", "Este lote possui apenas 1 CP.")
+            return
+
+        cp_corte = simpledialog.askinteger(
+            "Dividir Lote por CP",
+            f"Lote atual: CPs {formatar_faixa_cps(cps)} ({len(cps)} CPs).\n\n"
+            f"Informe o primeiro CP do NOVO lote (entre {cps[1]} e {cps[-1]}):",
+            minvalue=cps[1],
+            maxvalue=cps[-1],
+            parent=self.root,
+        )
+        if cp_corte is None:
+            return
+
+        parte1 = [c for c in cps if c < cp_corte]
+        parte2 = [c for c in cps if c >= cp_corte]
+        if not parte1 or not parte2:
+            messagebox.showwarning("Aviso", "Informe um CP válido dentro do lote.")
+            return
+
+        est_map = lote.get("estacas_por_cp") or {}
+        marcado_orig = bool(lote.get("marcado", False))
+        lote1 = dict(lote, cps=parte1, eh_juncao=False, marcado=marcado_orig)
+        lote1.pop("origem_lotes", None)
+        lote1["estacas_por_cp"] = {c: est_map[c] for c in parte1 if c in est_map}
+        aplicar_estacas_lote(lote1)
+
+        lote2 = dict(lote, cps=parte2, rg=None, toneladas=None, eh_juncao=False, marcado=marcado_orig)
+        lote2.pop("origem_lotes", None)
+        lote2["estacas_por_cp"] = {c: est_map[c] for c in parte2 if c in est_map}
+        aplicar_estacas_lote(lote2)
+
+        self.lotes[idx : idx + 1] = [lote1, lote2]
+        self.lotes.sort(key=lambda l: (l["data_exec"], l["cps"][0]))
+        self.var_kpi_lotes.set(str(len(self.lotes)))
+        self._redesenhar_treeview(selecionar_idx=idx)
+
+    # ----------------------------------------------------------------------
+    # Log colorido + Preenchimento em lote (todos os lotes marcados ☑)
+    # ----------------------------------------------------------------------
+
+    def _log(self, msg: str):
+        self.root.after(0, lambda m=msg: self._append_log(m) if self._ui_ativa() else None)
+
+    def _append_log(self, msg: str):
+        tag = None
+        if msg.startswith("[OK]") or msg.startswith("[SALVO]") or msg.startswith(">>>"):
+            tag = "ok"
+        elif (
+            msg.startswith("[LOTES]")
+            or msg.startswith("[LEITURA]")
+            or msg.startswith("[MEMÓRIA]")
+        ):
+            tag = "info"
+        elif msg.startswith("[AVISO]") or msg.startswith("[BACKUP]"):
+            tag = "warn"
+        elif msg.startswith("[ERRO]"):
+            tag = "err"
+        if tag:
+            self.txt_log.insert(tk.END, msg + "\n", tag)
+        else:
+            self.txt_log.insert(tk.END, msg + "\n")
+        self.txt_log.see(tk.END)
+
+    def _adicionar_lotes_marcados(self):
+        origem_original = self.var_planilha.get().strip()
+        vazios = self.var_vazios.get().strip()
+        modo = self.var_modo_salvamento.get()
+
+        if not origem_original or not os.path.isfile(origem_original):
+            messagebox.showwarning("Aviso", "Selecione a planilha CORPO DE PROVA.")
+            return
+        if not vazios or not os.path.isfile(vazios):
+            messagebox.showwarning("Aviso", "Selecione a planilha de ensaios / CPs.")
+            return
+
+        planilha_leitura, caminho_saida = self._obter_caminhos_ativos()
+        if not caminho_saida:
+            messagebox.showwarning("Aviso", "Informe o caminho do arquivo de cópia.")
+            return
+
+        if modo == "copia" and os.path.abspath(origem_original) == os.path.abspath(caminho_saida):
+            messagebox.showwarning(
+                "Aviso",
+                "No modo 'Criar cópia', informe um arquivo diferente do original\n"
+                "ou selecione 'Salvar direto'.",
+            )
+            return
+
+        if not self.lotes:
+            messagebox.showinfo("Aviso", "Não há lotes pendentes para preencher.")
+            return
+
+        sel = self.tree.selection()
+
+        if self._form_sujo and len(sel) == 1:
+            if self._aplicar_selecionado(marcar_auto=False) is None:
+                return
+
+        lotes_alvo = [lt for lt in self.lotes if lt.get("marcado")]
+
+        if not lotes_alvo:
+            if not sel:
+                messagebox.showinfo(
+                    "Nenhum lote marcado",
+                    "Marque ☑ na primeira coluna os lotes que deseja adicionar na planilha "
+                    "(ou selecione um lote na tabela).",
+                )
+                return
+            if len(sel) == 1:
+                idx = self._aplicar_selecionado(marcar_auto=False)
+                if idx is None:
+                    return
+                lotes_alvo = [self.lotes[idx]]
+            else:
+                lotes_alvo = [self.lotes[int(s)] for s in sorted(sel, key=int)]
+
+        sem_rg = [lt for lt in lotes_alvo if lt.get("rg") is None]
+        if sem_rg:
+            if len(lotes_alvo) == 1:
+                faixa_unica = formatar_faixa_cps(lotes_alvo[0]["cps"])
+                msg_rg = (
+                    f"O lote CPs {faixa_unica} está sem Nº RG preenchido.\n"
+                    f"Deseja preencher na planilha mesmo assim?"
+                )
+            else:
+                msg_rg = (
+                    f"{len(sem_rg)} de {len(lotes_alvo)} lote(s) marcado(s) estão sem Nº RG preenchido.\n"
+                    f"Deseja preencher todos na planilha mesmo assim?"
+                )
+            if not messagebox.askyesno("Nº RG em branco", msg_rg, parent=self.root):
+                self._focar_campo(self.ent_rg)
+                return
+
+        for lote in lotes_alvo:
+            if lote.get("traco") == "16-19MM":
+                faixa_lt = formatar_faixa_cps(lote["cps"])
+                resp = messagebox.askyesnocancel(
+                    "Código do Projeto 16-19",
+                    f"O lote CPs {faixa_lt} veio como 16-19MM sem código (804 ou 889).\n\n"
+                    f"SIM  -> 16-19: NEOVIA-804\n"
+                    f"NÃO  -> 16-19: NEOVIA-889\n"
+                    f"CANCELAR -> abortar lançamento",
+                    parent=self.root,
+                )
+                if resp is None:
+                    return
+                cod_esc = "804" if resp else "889"
+                lote["traco"] = PRODUTO_MAP[cod_esc][0]
+                lote["projeto_forcado"] = PRODUTO_MAP[cod_esc][1]
+                if lote in self.lotes:
+                    self._atualizar_linha_visual(self.lotes.index(lote))
+
+        cps_todos = set()
+        extras_por_cp = {}
+        linhas_log_lotes = []
+
+        for lote in lotes_alvo:
+            cps_lote = list(lote["cps"])
+            ultimo_cp_lote = cps_lote[-1]
+            for cp in cps_lote:
+                cps_todos.add(cp)
+                extras_por_cp[cp] = {
+                    "est_inicial": lote["est_inicial"],
+                    "est_final": lote["est_final"],
+                    "rg": lote["rg"],
+                    "turno": lote["turno"],
+                    "equipe": lote["equipe"],
+                    "toneladas": lote["toneladas"] if cp == ultimo_cp_lote else None,
+                    "traco": lote["traco"] if lote.get("projeto_forcado") else None,
+                    "projeto": lote.get("projeto_forcado"),
+                }
+            ton_str = (
+                formatar_toneladas_exibicao(lote["toneladas"])
+                if lote["toneladas"] is not None
+                else "-"
+            )
+            tipo_tag = "JUNÇÃO" if lote.get("eh_juncao") else "LOTE"
+            linhas_log_lotes.append(
+                f"[{tipo_tag}] {formatar_data_lote(lote)} | "
+                f"CPs {formatar_faixa_cps(cps_lote)} ({len(cps_lote)} CPs) | "
+                f"RG: {lote['rg'] or '-'} | Turno: {lote['turno'] or '-'} | "
+                f"Equipe: {lote['equipe'] or '-'} | Ton: {ton_str}"
+            )
+
+        replicar_dia = self.var_replicar_dia.get()
+
+        if modo == "salvar" and self.var_backup_auto.get():
+            abs_saida = os.path.abspath(caminho_saida)
+            if abs_saida not in self.backup_criado_para and os.path.isfile(caminho_saida):
+                base, ext = os.path.splitext(caminho_saida)
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                arq_bak = f"{base}_BACKUP_{ts}{ext}"
+                shutil.copy2(caminho_saida, arq_bak)
+                self.backup_criado_para.add(abs_saida)
+                self._append_log(f"[BACKUP] Cópia de segurança criada: {arq_bak}")
+
+        qtd_lotes = len(lotes_alvo)
+        qtd_cps = len(cps_todos)
+        self.btn_adicionar_lote.set_enabled(
+            False, f"PREENCHENDO {qtd_lotes} LOTE(S)..."
+        )
+        self.btn_carregar.set_enabled(False)
+        self.btn_juntar_lotes.set_enabled(False)
+        self.btn_desfazer_juncao.set_enabled(False)
+        self.progress.start(10)
+        self.var_status_rodape.set(
+            f"Gravando {qtd_lotes} lote(s) ({qtd_cps} CPs) na planilha..."
+        )
+
+        def tarefa():
+            try:
+                modo_txt = "CÓPIA" if modo == "copia" else "SALVAR DIRETO"
+                self._log(
+                    f">>> [{modo_txt}] Iniciando preenchimento de {qtd_lotes} lote(s) ({qtd_cps} CPs):"
+                )
+                for linha_lt in linhas_log_lotes:
+                    self._log(f"    • {linha_lt}")
+
+                resumo = preencher_planilha(
+                    planilha_leitura,
+                    vazios,
+                    caminho_saida,
+                    cps_permitidos=cps_todos,
+                    extras_por_cp=extras_por_cp,
+                    replicar_segmento_dia=replicar_dia,
+                    log_fn=self._log,
+                )
+
+                def apos_sucesso():
+                    if not self._ui_ativa():
+                        return
+                    self.progress.stop()
+                    if modo == "copia":
+                        self.copia_ja_criada = True
+                    for lt in self.lotes:
+                        if set(lt["cps"]).issubset(cps_todos):
+                            lt["marcado"] = False
+                    self.btn_adicionar_lote.set_enabled(True, self._texto_botao_principal())
+                    self.btn_carregar.set_enabled(True, "Atualizar")
+
+                    faixa_geral = formatar_faixa_cps(resumo["preenchidos"])
+                    messagebox.showinfo(
+                        "Planilha Preenchida",
+                        f"{qtd_lotes} lote(s) gravado(s) com sucesso!\n\n"
+                        f"Modo: {'Cópia da planilha' if modo == 'copia' else 'Salvo na própria planilha'}\n"
+                        f"CPs preenchidos: {len(resumo['preenchidos'])}"
+                        + (f" ({faixa_geral})" if faixa_geral else "")
+                        + f"\nCPs já existentes ignorados: {len(resumo['ignorados'])}\n"
+                        f"Tempo: {resumo['tempo_s']:.2f}s\n\n"
+                        f"Arquivo:\n{resumo['saida']}",
+                    )
+                    self._carregar_lotes(silencioso=True)
+
+                self.root.after(0, apos_sucesso)
+            except Exception as exc:
+                self._log(f"[ERRO] {exc}")
+                self.root.after(
+                    0,
+                    lambda e=exc: (
+                        (
+                            self.progress.stop(),
+                            self.btn_adicionar_lote.set_enabled(True, self._texto_botao_principal()),
+                            self.btn_carregar.set_enabled(True, "Atualizar"),
+                            self._atualizar_botoes_juncao(),
+                            self.var_status_rodape.set(f"Erro: {e}"),
+                            messagebox.showerror("Erro ao preencher planilha", str(e)),
+                        )
+                        if self._ui_ativa()
+                        else None
+                    ),
+                )
+
+        threading.Thread(target=tarefa, daemon=True).start()
+
+
+def iniciar(root, voltar_menu_callback=None):
+    """Ponto de entrada integrado chamado pela Central Modular."""
+    app = AppPreenchimentoCP(root, voltar_menu_callback=voltar_menu_callback)
+    root._modulo_ativo = app
+    return app
+
+
+def main():
+    if sys.platform == "win32":
+        with suppress(Exception):
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+
+    root = tk.Tk()
+    iniciar(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
