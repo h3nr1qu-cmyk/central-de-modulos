@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-09 13:50:19",
+  "atualizado_em": "2026-12-09 13:51:43",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -54,17 +54,6 @@
       "sha256": "ef3f7a150d3ff41b908208179511d83a4cd2335c1cce3ad5e6d1b3a5df90b3c5",
       "tamanho": 168698,
       "atualizado_em": "2026-12-09 11:53:05",
-      "publicado_por": "Henrique Felismino Neto"
-    },
-    "PREPARADOR DE KIT 11.7.py": {
-      "arquivo": "PREPARADOR DE KIT 11.7.py",
-      "nome": "3. Preparatório Kit de Ensaios",
-      "descricao": "Montagem simultânea em abas compactas arrastáveis sem duplicidade, cópia automática na pasta, seleção múltipla, Lixeira nativa, persistência (.kit_config.json), relatório de pendências em PDF e consolidado mensal.",
-      "icone": "🗂️",
-      "cor": "#0F766E",
-      "sha256": "b8c9bcacf4ba83fffc4043a5204010180a446332b12f07523a56629c12d5404d",
-      "tamanho": 310652,
-      "atualizado_em": "2026-12-09 13:50:19",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
