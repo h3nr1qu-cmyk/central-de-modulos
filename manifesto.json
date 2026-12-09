@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-09 10:53:35",
+  "atualizado_em": "2026-12-09 10:55:22",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -54,17 +54,6 @@
       "sha256": "4ba715772a3a88237bd1dd08c77f7af5d708ba9595bb90f25b711d14b6e23023",
       "tamanho": 305145,
       "atualizado_em": "2026-12-08 08:51:16",
-      "publicado_por": "Henrique Felismino Neto"
-    },
-    "gemini-code-1796823483042.py": {
-      "arquivo": "gemini-code-1796823483042.py",
-      "nome": "3. Preparatório Kit de Ensaios",
-      "descricao": "Montagem simultânea em abas compactas arrastáveis sem duplicidade, cópia automática na pasta, seleção múltipla, Lixeira nativa, persistência (.kit_config.json), conferência comparativa não-bloqueante de datas e documentos (com regra de Viga obrigatória no Projeto 866 Base Negra), relatório de pendências em PDF e consolidado mensal.",
-      "icone": "🗂️",
-      "cor": "#0F766E",
-      "sha256": "b947da34bcb601f604e84eb7cc5cf9b40194d1c1ec97ea7d2b3dbd59e159c27c",
-      "tamanho": 436958,
-      "atualizado_em": "2026-12-09 10:53:35",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
