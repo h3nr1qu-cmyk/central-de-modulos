@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-11 10:05:10",
+  "atualizado_em": "2026-12-11 10:05:46",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -54,17 +54,6 @@
       "sha256": "b8c9bcacf4ba83fffc4043a5204010180a446332b12f07523a56629c12d5404d",
       "tamanho": 310652,
       "atualizado_em": "2026-12-09 13:52:07",
-      "publicado_por": "Henrique Felismino Neto"
-    },
-    "gemini-code-1796994250751.py": {
-      "arquivo": "gemini-code-1796994250751.py",
-      "nome": "Apontamento Auto PDC",
-      "descricao": "Automação de leitura de planilhas PDC e preenchimento no Apontamento da Qualidade.",
-      "icone": "🚛",
-      "cor": "#1D74D8",
-      "sha256": "8c805a196244648d8a3d657e64ef613cb96482c9b5bb79fbe4abe7e485a4bb9f",
-      "tamanho": 110628,
-      "atualizado_em": "2026-12-11 10:05:10",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
