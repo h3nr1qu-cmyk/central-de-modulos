@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-13 14:22:59",
+  "atualizado_em": "2026-12-13 14:39:27",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -56,15 +56,15 @@
       "atualizado_em": "2026-12-13 12:59:31",
       "publicado_por": "Henrique Felismino Neto"
     },
-    "PREPARADOR DE KIT 11.13.py": {
-      "arquivo": "PREPARADOR DE KIT 11.13.py",
+    "PREPARADOR DE KIT 11.14.py": {
+      "arquivo": "PREPARADOR DE KIT 11.14.py",
       "nome": "3. Preparatório Kit de Ensaios",
       "descricao": "Montagem simultânea em abas compactas arrastáveis sem duplicidade, cópia automática na pasta, seleção múltipla, Lixeira nativa, persistência (.kit_config.json), relatório de pendências em PDF e consolidado mensal.",
       "icone": "🗂️",
       "cor": "#0F766E",
-      "sha256": "76b6fd2a946edf278bbfb7221a6c391886c96343aece66ad39f59f1d947afdb1",
-      "tamanho": 330082,
-      "atualizado_em": "2026-12-13 14:22:59",
+      "sha256": "a24cb232432dec2e5096e159825720c72276a98029615a8d80b20d90fea0a80f",
+      "tamanho": 337984,
+      "atualizado_em": "2026-12-13 14:39:27",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
