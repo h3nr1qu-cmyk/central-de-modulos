@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-13 16:03:24",
+  "atualizado_em": "2026-12-14 09:14:09",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -45,17 +45,6 @@
       "atualizado_em": "2026-12-09 11:53:05",
       "publicado_por": "Henrique Felismino Neto"
     },
-    "APONTAMENTO AUTO 2.3.py": {
-      "arquivo": "APONTAMENTO AUTO 2.3.py",
-      "nome": "Apontamento Auto PDC",
-      "descricao": "Automação de leitura de planilhas PDC e preenchimento no Apontamento da Qualidade.",
-      "icone": "🚛",
-      "cor": "#C81E1E",
-      "sha256": "839dbdc06bd23ebe609e25689abb0b16520eeb247ef0bb56f935596b68a0013d",
-      "tamanho": 194057,
-      "atualizado_em": "2026-12-13 12:59:31",
-      "publicado_por": "Henrique Felismino Neto"
-    },
     "PREPARADOR DE KIT 11.16.py": {
       "arquivo": "PREPARADOR DE KIT 11.16.py",
       "nome": "3. Preparatório Kit de Ensaios",
@@ -65,6 +54,17 @@
       "sha256": "9f7d2358cb3bf7bac348ade02e601e17dddfdc33dd7ad0b024d96a85a395a948",
       "tamanho": 349769,
       "atualizado_em": "2026-12-13 16:03:24",
+      "publicado_por": "Henrique Felismino Neto"
+    },
+    "APONTAMENTO AUTO 2.4.py": {
+      "arquivo": "APONTAMENTO AUTO 2.4.py",
+      "nome": "Apontamento Auto PDC",
+      "descricao": "Automação de leitura de planilhas PDC e preenchimento no Apontamento da Qualidade.",
+      "icone": "🚛",
+      "cor": "#C81E1E",
+      "sha256": "24c95c71c251dfc24d2811612cc2684575f63f5b1277d6e88d00bfe46809694a",
+      "tamanho": 194899,
+      "atualizado_em": "2026-12-14 09:14:09",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
