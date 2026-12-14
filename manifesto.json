@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-14 10:55:33",
+  "atualizado_em": "2026-12-14 12:12:47",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -21,17 +21,6 @@
       "sha256": "3ce4071ffcd4b1bf209c5e0ccf41f10b8d37d152a069af2392ea059417bd4f66",
       "tamanho": 161869,
       "atualizado_em": "2026-12-07 09:58:29",
-      "publicado_por": "Henrique Felismino Neto"
-    },
-    "PREENCHIMENTO DE VAZIOS 2.9.py": {
-      "arquivo": "PREENCHIMENTO DE VAZIOS 2.9.py",
-      "nome": "4. Preenchimento de Vazios",
-      "descricao": "Lançamento automático de CPs na aba DADOS via XML com leitor universal (VAZIOS CP, Extração Consolidada, CSV e outros).",
-      "icone": "📊",
-      "cor": "#2563EB",
-      "sha256": "ef3f7a150d3ff41b908208179511d83a4cd2335c1cce3ad5e6d1b3a5df90b3c5",
-      "tamanho": 168698,
-      "atualizado_em": "2026-12-09 11:53:05",
       "publicado_por": "Henrique Felismino Neto"
     },
     "PREPARADOR DE KIT 11.16.py": {
@@ -65,6 +54,17 @@
       "sha256": "e01b1d1aa30cc29b80ed81b93aeac54a39a23e19bfffc736b243bd35f0854e71",
       "tamanho": 200010,
       "atualizado_em": "2026-12-14 10:55:33",
+      "publicado_por": "Henrique Felismino Neto"
+    },
+    "PREENCHIMENTO DE VAZIOS 3.0.py": {
+      "arquivo": "PREENCHIMENTO DE VAZIOS 3.0.py",
+      "nome": "4. Preenchimento de Vazios",
+      "descricao": "Lançamento automático de CPs na aba DADOS via XML com leitor universal, painel lateral organizado e listagem completa de CPs da planilha de vazios.",
+      "icone": "📊",
+      "cor": "#2563EB",
+      "sha256": "30c6b745f7708d3b01028309a60fa48d0d2d3cc60aa5a2f56f69ba6357fd6676",
+      "tamanho": 191076,
+      "atualizado_em": "2026-12-14 12:12:47",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
