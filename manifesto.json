@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-14 09:14:09",
+  "atualizado_em": "2026-12-14 10:55:33",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -12,17 +12,6 @@
     "publicado_por": "Henrique Felismino Neto"
   },
   "modulos": {
-    "EXTRACAO DE CP 3.2.py": {
-      "arquivo": "EXTRACAO DE CP 3.2.py",
-      "nome": "2. Extração de CP (PROC–IBR–ROD 101/2020)",
-      "descricao": "Leitura de documentos (Excel, Word, PDF), cálculo de estacas e amostragem (Projetos 818, 889, 804, 915 e 866) e exportação em XLSX/PDF.",
-      "icone": "🧪",
-      "cor": "#15803D",
-      "sha256": "5424c577e1cac6c7dce03c1d1c24e2b2e8a94a5d9e9cff4b1db0d17973dc30af",
-      "tamanho": 182102,
-      "atualizado_em": "2026-12-07 09:58:13",
-      "publicado_por": "Henrique Felismino Neto"
-    },
     "RELATORIO DE CAP 3.4.py": {
       "arquivo": "RELATORIO DE CAP 3.4.py",
       "nome": "1. Relatório de Chegada de CAP",
@@ -65,6 +54,17 @@
       "sha256": "24c95c71c251dfc24d2811612cc2684575f63f5b1277d6e88d00bfe46809694a",
       "tamanho": 194899,
       "atualizado_em": "2026-12-14 09:14:09",
+      "publicado_por": "Henrique Felismino Neto"
+    },
+    "EXTRACAO DE CP 3.3.py": {
+      "arquivo": "EXTRACAO DE CP 3.3.py",
+      "nome": "2. Extração de CP (PROC–IBR–ROD 101/2020)",
+      "descricao": "Leitura de documentos (Excel, Word, PDF), cálculo de estacas e amostragem (Projetos 818, 889, 804, 915 e 866), impressão direta e exportação em XLSX/PDF.",
+      "icone": "🧪",
+      "cor": "#15803D",
+      "sha256": "e01b1d1aa30cc29b80ed81b93aeac54a39a23e19bfffc736b243bd35f0854e71",
+      "tamanho": 200010,
+      "atualizado_em": "2026-12-14 10:55:33",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
