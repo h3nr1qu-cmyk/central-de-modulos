@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-14 12:36:19",
+  "atualizado_em": "2026-12-14 12:43:08",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -56,15 +56,15 @@
       "atualizado_em": "2026-12-14 10:55:33",
       "publicado_por": "Henrique Felismino Neto"
     },
-    "PREENCHIMENTO DE VAZIOS 3.1.py": {
-      "arquivo": "PREENCHIMENTO DE VAZIOS 3.1.py",
+    "VAZIOS 3.2.py": {
+      "arquivo": "VAZIOS 3.2.py",
       "nome": "4. Preenchimento de Vazios",
-      "descricao": "Lançamento automático de CPs na aba DADOS via XML com leitor universal, filtros de data independentes por tabela, painel lateral organizado e listagem completa de CPs.",
+      "descricao": "Lançamento automático de CPs na aba DADOS via XML com leitor universal, tabelas responsivas em tela cheia, filtros de data independentes e listagem compacta de CPs.",
       "icone": "📊",
       "cor": "#2563EB",
-      "sha256": "678cacb13d1d3494b14e3a64f835f29e4a8cbfb6fd1b4414600440cf97fc0c58",
-      "tamanho": 213787,
-      "atualizado_em": "2026-12-14 12:36:19",
+      "sha256": "b77ebc41000f35d9834d48aa35e79ee5dcfadfadc7cf2625e15a788e5e43b63f",
+      "tamanho": 219362,
+      "atualizado_em": "2026-12-14 12:43:08",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
