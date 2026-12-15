@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-15 11:38:51",
+  "atualizado_em": "2026-12-15 12:47:57",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -21,17 +21,6 @@
       "sha256": "3ce4071ffcd4b1bf209c5e0ccf41f10b8d37d152a069af2392ea059417bd4f66",
       "tamanho": 161869,
       "atualizado_em": "2026-12-07 09:58:29",
-      "publicado_por": "Henrique Felismino Neto"
-    },
-    "PREPARADOR DE KIT 11.16.py": {
-      "arquivo": "PREPARADOR DE KIT 11.16.py",
-      "nome": "3. Preparatório Kit de Ensaios",
-      "descricao": "Montagem simultânea em abas compactas arrastáveis sem duplicidade, cópia automática na pasta, seleção múltipla, Lixeira nativa, persistência (.kit_config.json), relatório de pendências em PDF e consolidado mensal.",
-      "icone": "🗂️",
-      "cor": "#0F766E",
-      "sha256": "9f7d2358cb3bf7bac348ade02e601e17dddfdc33dd7ad0b024d96a85a395a948",
-      "tamanho": 349769,
-      "atualizado_em": "2026-12-13 16:03:24",
       "publicado_por": "Henrique Felismino Neto"
     },
     "EXTRACAO DE CP 3.3.py": {
@@ -65,6 +54,17 @@
       "sha256": "459bf6154822834fad157d63890485b3085571409fdb0a1f1d92a2b8a32c4cd7",
       "tamanho": 223591,
       "atualizado_em": "2026-12-15 11:38:51",
+      "publicado_por": "Henrique Felismino Neto"
+    },
+    "PREPARADOR DE KIT 11.18.py": {
+      "arquivo": "PREPARADOR DE KIT 11.18.py",
+      "nome": "3. Preparatório Kit de Ensaios",
+      "descricao": "Montagem simultânea em abas compactas arrastáveis sem duplicidade, cópia automática na pasta, seleção múltipla, Lixeira nativa, persistência (.kit_config.json), relatório de pendências em PDF e consolidado mensal.",
+      "icone": "🗂️",
+      "cor": "#0F766E",
+      "sha256": "f2af35231afafa57c8b57f8faf20c9758e4e82f101aa329583fadda296177a89",
+      "tamanho": 360058,
+      "atualizado_em": "2026-12-15 12:47:57",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
