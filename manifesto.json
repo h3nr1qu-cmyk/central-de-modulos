@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-15 10:36:11",
+  "atualizado_em": "2026-12-15 10:43:13",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -56,15 +56,15 @@
       "atualizado_em": "2026-12-14 12:43:08",
       "publicado_por": "Henrique Felismino Neto"
     },
-    "APONTAMENTO AUTO 2.5.py": {
-      "arquivo": "APONTAMENTO AUTO 2.5.py",
+    "APONTAMENTO AUTO 2.6.py": {
+      "arquivo": "APONTAMENTO AUTO 2.6.py",
       "nome": "Apontamento Auto PDC",
       "descricao": "Automação de leitura de planilhas PDC e preenchimento no Apontamento da Qualidade.",
       "icone": "🚛",
       "cor": "#C81E1E",
-      "sha256": "2bb4bdfc4ecbfd86c82f5a7315144867bb7b66d22685bd0c5f6bf2bfe27da1f8",
-      "tamanho": 226810,
-      "atualizado_em": "2026-12-15 10:36:11",
+      "sha256": "ea904eb7562702cc3fee4c62de9e7eeb75df26436f80e891d6607e9501b9cde5",
+      "tamanho": 244619,
+      "atualizado_em": "2026-12-15 10:43:13",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
