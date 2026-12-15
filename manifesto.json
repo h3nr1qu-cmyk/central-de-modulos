@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-14 12:43:08",
+  "atualizado_em": "2026-12-15 10:36:11",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -34,17 +34,6 @@
       "atualizado_em": "2026-12-13 16:03:24",
       "publicado_por": "Henrique Felismino Neto"
     },
-    "APONTAMENTO AUTO 2.4.py": {
-      "arquivo": "APONTAMENTO AUTO 2.4.py",
-      "nome": "Apontamento Auto PDC",
-      "descricao": "Automação de leitura de planilhas PDC e preenchimento no Apontamento da Qualidade.",
-      "icone": "🚛",
-      "cor": "#C81E1E",
-      "sha256": "24c95c71c251dfc24d2811612cc2684575f63f5b1277d6e88d00bfe46809694a",
-      "tamanho": 194899,
-      "atualizado_em": "2026-12-14 09:14:09",
-      "publicado_por": "Henrique Felismino Neto"
-    },
     "EXTRACAO DE CP 3.3.py": {
       "arquivo": "EXTRACAO DE CP 3.3.py",
       "nome": "2. Extração de CP (PROC–IBR–ROD 101/2020)",
@@ -65,6 +54,17 @@
       "sha256": "b77ebc41000f35d9834d48aa35e79ee5dcfadfadc7cf2625e15a788e5e43b63f",
       "tamanho": 219362,
       "atualizado_em": "2026-12-14 12:43:08",
+      "publicado_por": "Henrique Felismino Neto"
+    },
+    "APONTAMENTO AUTO 2.5.py": {
+      "arquivo": "APONTAMENTO AUTO 2.5.py",
+      "nome": "Apontamento Auto PDC",
+      "descricao": "Automação de leitura de planilhas PDC e preenchimento no Apontamento da Qualidade.",
+      "icone": "🚛",
+      "cor": "#C81E1E",
+      "sha256": "2bb4bdfc4ecbfd86c82f5a7315144867bb7b66d22685bd0c5f6bf2bfe27da1f8",
+      "tamanho": 226810,
+      "atualizado_em": "2026-12-15 10:36:11",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
