@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-15 10:43:13",
+  "atualizado_em": "2026-12-15 11:35:46",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -45,17 +45,6 @@
       "atualizado_em": "2026-12-14 10:55:33",
       "publicado_por": "Henrique Felismino Neto"
     },
-    "VAZIOS 3.2.py": {
-      "arquivo": "VAZIOS 3.2.py",
-      "nome": "4. Preenchimento de Vazios",
-      "descricao": "Lançamento automático de CPs na aba DADOS via XML com leitor universal, tabelas responsivas em tela cheia, filtros de data independentes e listagem compacta de CPs.",
-      "icone": "📊",
-      "cor": "#2563EB",
-      "sha256": "b77ebc41000f35d9834d48aa35e79ee5dcfadfadc7cf2625e15a788e5e43b63f",
-      "tamanho": 219362,
-      "atualizado_em": "2026-12-14 12:43:08",
-      "publicado_por": "Henrique Felismino Neto"
-    },
     "APONTAMENTO AUTO 2.6.py": {
       "arquivo": "APONTAMENTO AUTO 2.6.py",
       "nome": "Apontamento Auto PDC",
@@ -65,6 +54,17 @@
       "sha256": "ea904eb7562702cc3fee4c62de9e7eeb75df26436f80e891d6607e9501b9cde5",
       "tamanho": 244619,
       "atualizado_em": "2026-12-15 10:43:13",
+      "publicado_por": "Henrique Felismino Neto"
+    },
+    "VAZIOS 3.3.py": {
+      "arquivo": "VAZIOS 3.3.py",
+      "nome": "4. Preenchimento de Vazios",
+      "descricao": "Lançamento automático de CPs na aba DADOS via XML com leitor universal, tabelas responsivas em tela cheia, filtros de data independentes e listagem compacta de CPs.",
+      "icone": "📊",
+      "cor": "#2563EB",
+      "sha256": "bc9cbe637aaff887ffa4633ea8f70b79551f06951db69c63fa05f4c960455845",
+      "tamanho": 222540,
+      "atualizado_em": "2026-12-15 11:35:46",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
