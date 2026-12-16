@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-16 10:22:58",
+  "atualizado_em": "2026-12-16 10:33:26",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -56,15 +56,15 @@
       "atualizado_em": "2026-12-15 14:31:12",
       "publicado_por": "Henrique Felismino Neto"
     },
-    "EXTRACAO DE CP 3.10.py": {
-      "arquivo": "EXTRACAO DE CP 3.10.py",
+    "EXTRACAO DE CP 3.11.py": {
+      "arquivo": "EXTRACAO DE CP 3.11.py",
       "nome": "Extração de CP",
       "descricao": "Leitura de documentos (Excel, Word, PDF), cálculo de estacas e amostragem (Projetos 818, 889, 804, 915 e 866), impressão direta e exportação em XLSX/PDF.",
       "icone": "🧪",
       "cor": "#15803D",
-      "sha256": "625756dd5be8e66f9704d269c6cc17bb36d07413751dae8738a5a7d4dfa31c32",
-      "tamanho": 239374,
-      "atualizado_em": "2026-12-16 10:22:58",
+      "sha256": "a511e03d6881a12769593befbf4aec46de5b573c6742aa2a9fee61c5612f74b6",
+      "tamanho": 247943,
+      "atualizado_em": "2026-12-16 10:33:26",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
