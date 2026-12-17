@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-17 17:32:11",
+  "atualizado_em": "2026-12-17 17:33:24",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -72,10 +72,10 @@
       "nome": "Organizador de PDF",
       "descricao": "Organize, gire, duplique, extraia, junte e imprima páginas de arquivos PDF.",
       "icone": "📄",
-      "cor": "#4B5563",
-      "sha256": "69342893a9923b4c672fb758d90216013c08758770cfe74f7f133bd787db6cba",
+      "cor": "#000040",
+      "sha256": "043fa37eea41b9baed440ec6b9bd17318471d3ac5f7232de1725122a4555d1b8",
       "tamanho": 91156,
-      "atualizado_em": "2026-12-17 17:28:45",
+      "atualizado_em": "2026-12-17 17:33:24",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
