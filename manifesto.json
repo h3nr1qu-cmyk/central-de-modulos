@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-17 17:33:54",
+  "atualizado_em": "2026-12-17 17:34:18",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -25,13 +25,13 @@
     },
     "VAZIOS 3.5.py": {
       "arquivo": "VAZIOS 3.5.py",
-      "nome": "4. Preenchimento de Vazios",
+      "nome": "Preenchimento de Vazios",
       "descricao": "Lançamento automático de CPs na aba DADOS via XML com leitor universal, tabelas responsivas em tela cheia, filtros de data independentes e listagem compacta de CPs.",
       "icone": "📊",
       "cor": "#2563EB",
-      "sha256": "459bf6154822834fad157d63890485b3085571409fdb0a1f1d92a2b8a32c4cd7",
-      "tamanho": 223591,
-      "atualizado_em": "2026-12-15 11:38:51",
+      "sha256": "4a76b298514a26189eb17a1456276de7611011d8a3519a4aa17bb32cd24c58fe",
+      "tamanho": 223588,
+      "atualizado_em": "2026-12-17 17:34:18",
       "publicado_por": "Henrique Felismino Neto"
     },
     "PREPARADOR DE KIT 11.21.py": {
