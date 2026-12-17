@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-17 17:28:45",
+  "atualizado_em": "2026-12-17 17:30:04",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -76,6 +76,17 @@
       "sha256": "69342893a9923b4c672fb758d90216013c08758770cfe74f7f133bd787db6cba",
       "tamanho": 91156,
       "atualizado_em": "2026-12-17 17:28:45",
+      "publicado_por": "Henrique Felismino Neto"
+    },
+    "GERADOR DE EXE 2.0.py": {
+      "arquivo": "GERADOR DE EXE 2.0.py",
+      "nome": "Gerador De Exe",
+      "descricao": "Script Python independente (abre em janela separada).",
+      "icone": "⚙️",
+      "cor": "#4D3F72",
+      "sha256": "be7c998fa63370756f1c67d7b15a92ad724fe5516ee77b16a988982b91d0f255",
+      "tamanho": 58769,
+      "atualizado_em": "2026-12-17 17:30:04",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
