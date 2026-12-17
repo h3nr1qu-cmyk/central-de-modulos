@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-17 17:33:24",
+  "atualizado_em": "2026-12-17 17:33:54",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -14,13 +14,13 @@
   "modulos": {
     "RELATORIO DE CAP 3.4.py": {
       "arquivo": "RELATORIO DE CAP 3.4.py",
-      "nome": "1. Relatório de Chegada de CAP",
+      "nome": "Relatório de Chegada de CAP",
       "descricao": "Preenchimento automático da planilha de CAP com 6 registros fotográficos, auto-identificação visual offline, organização/rotação global de PDFs em A4 e geração de PDF completo.",
       "icone": "🛢️",
       "cor": "#1E3A8A",
-      "sha256": "3ce4071ffcd4b1bf209c5e0ccf41f10b8d37d152a069af2392ea059417bd4f66",
-      "tamanho": 161869,
-      "atualizado_em": "2026-12-07 09:58:29",
+      "sha256": "0c3b110042a0d8e9b611d06e0ca1761b376f444dee1a3c20ac539d78ea483ec1",
+      "tamanho": 161890,
+      "atualizado_em": "2026-12-17 17:33:54",
       "publicado_por": "Henrique Felismino Neto"
     },
     "VAZIOS 3.5.py": {
