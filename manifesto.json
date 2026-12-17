@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-17 17:34:18",
+  "atualizado_em": "2026-12-17 17:37:37",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -61,10 +61,10 @@
       "nome": "Apontamento Auto PDC",
       "descricao": "Automação de leitura de planilhas PDC e preenchimento no Apontamento da Qualidade.",
       "icone": "🚛",
-      "cor": "#C81E1E",
-      "sha256": "792079b10bdc8a529839397d8b8d6ed6659d6bd67873cf1841e651be92a83b66",
+      "cor": "#000000",
+      "sha256": "9b1c6ab630faf257ee30026f5ef46b10db0aabb220fcdc102da019abe60b4ce8",
       "tamanho": 272931,
-      "atualizado_em": "2026-12-17 07:25:39",
+      "atualizado_em": "2026-12-17 17:37:37",
       "publicado_por": "Henrique Felismino Neto"
     },
     "ORGANIZADOR DE PDF 1.3.py": {
