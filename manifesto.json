@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-17 07:25:39",
+  "atualizado_em": "2026-12-17 16:57:06",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -65,6 +65,17 @@
       "sha256": "792079b10bdc8a529839397d8b8d6ed6659d6bd67873cf1841e651be92a83b66",
       "tamanho": 272931,
       "atualizado_em": "2026-12-17 07:25:39",
+      "publicado_por": "Henrique Felismino Neto"
+    },
+    "ORGANIZADOR DE PDF 1.2.py": {
+      "arquivo": "ORGANIZADOR DE PDF 1.2.py",
+      "nome": "Organizador de PDF",
+      "descricao": "Organize, gire, duplique, extraia, junte e imprima páginas de arquivos PDF.",
+      "icone": "📄",
+      "cor": "#4B5563",
+      "sha256": "1ef57147fc69cc778c0d17236250a4dbcc45b4bc240a411ef030bf63cf1039d3",
+      "tamanho": 75705,
+      "atualizado_em": "2026-12-17 16:57:06",
       "publicado_por": "Henrique Felismino Neto"
     }
   }
