@@ -1,6 +1,6 @@
 {
   "schema_versao": 2,
-  "atualizado_em": "2026-12-17 17:30:15",
+  "atualizado_em": "2026-12-17 17:31:23",
   "publicado_por": "Henrique Felismino Neto",
   "db_usuarios_sha256": "aa3e93d2f6d5191b64d4a0e504e000227a89609935c6b7dc44d1bb01a6aac5ad",
   "central": {
@@ -36,13 +36,13 @@
     },
     "PREPARADOR DE KIT 11.21.py": {
       "arquivo": "PREPARADOR DE KIT 11.21.py",
-      "nome": "3. Preparatório Kit de Ensaios",
+      "nome": "Preparatório Kit de Ensaios",
       "descricao": "Montagem simultânea em abas compactas arrastáveis sem duplicidade, cópia automática na pasta, seleção múltipla, Lixeira nativa, persistência (.kit_config.json), relatório de pendências em PDF e consolidado mensal.",
       "icone": "🗂️",
-      "cor": "#0F766E",
-      "sha256": "e9ddb27a9d9d9edd5861ae06611c566dca082a0361c8421fe06a4a9bdb2ffe06",
-      "tamanho": 359600,
-      "atualizado_em": "2026-12-15 14:31:12",
+      "cor": "#004000",
+      "sha256": "6181766639f32399b0a8dc3561e28df8a3d334010b6a19d9428d3d0f5519f4c8",
+      "tamanho": 359559,
+      "atualizado_em": "2026-12-17 17:31:23",
       "publicado_por": "Henrique Felismino Neto"
     },
     "EXTRACAO DE CP 3.14.py": {
